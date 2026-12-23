@@ -244,10 +244,13 @@ class SharpSearch:
         for _ in range(MAX_CHUNKS):
             text = self._chunk(url, offset)
             more = CONTINUES.search(text)
-            page = UNTRUSTED.match(text[: more.start()] if more else text)
-            if not page:  # also "(the page has no text)", which sits outside the wrapper
+            body = text[: more.start()] if more else text
+            if body.endswith("(the page has no text)"):
                 raise SharpSearchError("fetch returned no page text")
-            parts.append(page.group(1) if offset else PAGE_HEADER.sub("", page.group(1), count=1))
+            # Releases before upstream PR #5 send the page without the wrapper.
+            page = UNTRUSTED.match(body)
+            body = page.group(1) if page else body
+            parts.append(body if offset else PAGE_HEADER.sub("", body, count=1))
             if not more:
                 break
             offset = int(more.group(1))

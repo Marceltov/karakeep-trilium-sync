@@ -372,12 +372,19 @@ def test_long_reddit_post_is_fetched_in_chunks_and_initialized_once():
 @pytest.mark.parametrize("chunk", [
     RuntimeError("Reddit blocked the request"),
     wrapped(f"# A post\n{POST_URL}") + "\n\n(the page has no text)",
-    "no wrapper",
+    f"# A post\n{POST_URL}\n\n(the page has no text)",
 ])
 def test_failed_reddit_fetch_becomes_link_only_note(chunk):
     _, content, labels = ks.render_note(reddit_bookmark(), FakeSharpSearch({0: chunk}).client())
     assert "<hr>" not in content and POST_URL in content and "Log In" not in content
     assert not any(name == "fetchedVia" for name, _ in labels)
+
+
+def test_reddit_post_without_wrapper_from_older_sharp_search():
+    fake = FakeSharpSearch({0: f"# A post\n{POST_URL}\n\nPost body"})
+    _, content, labels = ks.render_note(reddit_bookmark(), fake.client())
+    assert content.endswith("<hr><p>Post body</p>")
+    assert ("fetchedVia", "sharp-search") in labels
 
 
 def test_unreachable_sharp_search_becomes_link_only_note():
