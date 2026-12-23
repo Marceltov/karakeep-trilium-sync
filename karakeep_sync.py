@@ -259,7 +259,122 @@ class SharpSearch:
         markdown = "".join(parts).strip()
         if not markdown:
             raise SharpSearchError("fetch returned no page text")
+        return fix_markdown(markdown)
+
+
+def fix_markdown(markdown: str) -> str:
+    """Repairs lists and tables in sharp-search's Markdown.
+
+    shortcut: works around https://github.com/Belluxx/sharp-search/issues/9; drop when fixed upstream.
+    A list item comes out as "-", a blank line and its paragraph; a table as
+    "| a | b" rows without the separator row and the closing pipe.
+    """
+    lines, out, fence, i = markdown.split("\n"), [], False, 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("```"):
+            fence = not fence
+        if not fence and line.strip() == "-":
+            text = lines[i + 2] if i + 2 < len(lines) and not lines[i + 1].strip() else ""
+            if text.strip() and not text.startswith(("-", "#", "|", "```")):
+                if len(out) >= 2 and not out[-1] and out[-2].startswith("- "):
+                    out.pop()  # keep consecutive items as one tight list
+                out.append(f"- {text}")
+                i += 3
+            else:
+                i += 1  # a "-" without a paragraph of its own is dropped
+            continue
+        if not fence and line.startswith("| "):
+            rows = []
+            while i < len(lines) and lines[i].startswith("| "):
+                row = lines[i].rstrip()
+                rows.append(row if row.endswith("|") else row + " |")
+                i += 1
+            out += [rows[0], "|" + " --- |" * (rows[0].count("|") - 1), *rows[1:]]
+            continue
+        out.append(line)
+        i += 1
+    return "\n".join(out)
+
+
+def _blocks(markdown: str) -> list[str]:
+    """The Markdown's blocks, split at blank lines outside code fences."""
+    blocks, current, fence = [], [], False
+    for line in markdown.split("\n"):
+        if line.startswith("```"):
+            fence = not fence
+        if line.strip() or fence:
+            current.append(line)
+        elif current:
+            blocks.append("\n".join(current))
+            current = []
+    if current:
+        blocks.append("\n".join(current))
+    return blocks
+
+
+# shortcut: matches Reddit's page layout as of 2026-12; breaks when Reddit changes it.
+SUBREDDIT = re.compile(r"\[r/[^\]]+\]\(/r/[^)]+\)")
+USER = re.compile(r"\[(?:u/)?([^\]]+)\]\(/user/[^)]+\)")
+AGE = re.compile(r"\d+\s*\w+ ago")
+COMMENT_AGE = re.compile(r"(\[\d+\s*\w+ ago\]\([^)]+\))(?:\s+Edited\s.*)?")
+FLAIR = re.compile(r"\[[^\]]*\]\([^)]*\?f=flair_name[^)]*\)")
+NOISE = re.compile(
+    r"\[[Mm]ore repl(?:y|ies)\]\([^)]*\)"  # links to load more replies
+    r"|Top \d+% \w+"  # user flair such as "Top 1% Commenter"
+    r"|Moderator Announcement.*"
+)
+SORT_MENU = {"Best", "Top", "New", "Controversial", "Old", "Q&A", "Open comment sort options", "View More"}
+
+
+def clean_reddit_markdown(markdown: str) -> str:
+    """A Reddit page down to the post and its comments, without the site around them."""
+    blocks = [b.strip() for b in _blocks(markdown)]
+    title = next((i for i, b in enumerate(blocks) if b.startswith("# ")), None)
+    if title is None:
         return markdown
+    byline = [f"r/{b[3:b.index(']')]}" for b in blocks[:title] if SUBREDDIT.fullmatch(b)]
+    byline += [f"u/{m[1]}" for b in blocks[:title] if (m := USER.fullmatch(b))]
+    byline += [b for b in blocks[:title] if AGE.fullmatch(b)]
+    out = ["# " + blocks[title][1:].strip(), " · ".join(byline)]
+    rest = blocks[title + 1:]
+    if rest and FLAIR.fullmatch(rest[0]):
+        rest = rest[1:]
+    skipping = None  # "ad", "login" or "automod": drop blocks until that part ends
+    i = 0
+    while i < len(rest):
+        block, i = rest[i], i + 1
+        author = USER.fullmatch(block)
+        age = COMMENT_AGE.fullmatch(rest[i]) if author and i < len(rest) else None
+        if skipping == "ad" and (author or block in SORT_MENU or block.startswith("#")):
+            skipping = None
+        if skipping == "login" and block.startswith("By continuing"):
+            skipping = None
+            continue
+        if skipping == "automod" and age:
+            skipping = None
+        if skipping:
+            continue
+        if block.startswith("• [Ad]("):
+            if out and USER.fullmatch(out[-1]):
+                out.pop()  # the advertiser
+            skipping = "ad"
+        elif block == "Join the most real place on the internet":
+            skipping = "login"
+        elif age and author[1] == "AutoModerator":
+            skipping, i = "automod", i + 1
+        elif age:
+            out.append(f"**{block}** · {age[1]}")
+            i += 1
+        elif re.fullmatch(r"#+\s*Comments Section", block):
+            out.append("## Comments")
+        elif not (
+            NOISE.fullmatch(block)
+            or "[Reddit, Inc. ©" in block  # the sidebar and footer links
+            or all(line.removeprefix("- ").strip() in SORT_MENU for line in block.split("\n"))
+        ):
+            out.append(block)
+    return "\n\n".join(b for b in out if b)
 
 
 # Raw HTML in a page is escaped, and javascript:, data: and the like are no links.
@@ -342,7 +457,7 @@ def render_note(
             if reddit is None:
                 return title, "".join(header), labels + [("fetchedVia", "link-only")]
             try:
-                article = markdown_html(reddit.fetch(url), url)
+                article = markdown_html(clean_reddit_markdown(reddit.fetch(url)), url)
             except (httpx.HTTPError, SharpSearchError, ValueError, KeyError) as exc:
                 log.warning("Reddit post %s unavailable via sharp-search: %s", url, exc)
                 return title, "".join(header), labels + [("fetchedVia", "link-only")]

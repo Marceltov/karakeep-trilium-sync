@@ -2,7 +2,9 @@
 
 Reddit shows crawlers, Karakeep's included, a cookie and login page instead of the post, so Karakeep's capture of a Reddit post is useless. Reddit shut down its RSS feeds in November 2026 and doesn't give new apps API access, so the sync fetches Reddit posts through [sharp-search](https://github.com/Belluxx/sharp-search), which reads pages behind such walls.
 
-With `SHARP_SEARCH_URL` set, the sync ignores Karakeep's capture of a Reddit post and asks sharp-search's `fetch` tool for the page instead. sharp-search returns Markdown, which the sync turns into formatted text: headings, bold, lists, tables and links, with links within Reddit made absolute. HTML inside the page is shown as text, never run. The note holds the post and its comments, labelled `#fetchedVia=sharp-search`. Share links from the app (`/r/…/s/…`) work too: sharp-search resolves them itself.
+With `SHARP_SEARCH_URL` set, the sync ignores Karakeep's capture of a Reddit post and asks sharp-search's `fetch` tool for the page instead. sharp-search returns Markdown, which the sync turns into formatted text: headings, bold, lists, tables and links, with links within Reddit made absolute. HTML inside the page is shown as text, never run. The note holds the post, with subreddit, author and age under its title, and the comments, each under its author; Reddit's menus, ads, login prompt and footer are left out. It is labelled `#fetchedVia=sharp-search`.
+
+That cleanup follows Reddit's page layout of December 2026 and may let some clutter through when Reddit changes it. Share links from the app (`/r/…/s/…`) work too: sharp-search resolves them itself.
 
 Without `SHARP_SEARCH_URL`, or if sharp-search can't fetch the post, the bookmark becomes a note holding just the link, labelled `#fetchedVia=link-only`, like a link whose crawl failed. It isn't retried by itself; [fetch it again](what-gets-imported.md#fetching-a-link-only-note-again) by hand. Link posts carry only the link, so open or fetch the linked article yourself.
 

@@ -2,6 +2,7 @@
 
 import json
 from datetime import date
+from pathlib import Path
 
 import httpx
 import pytest
@@ -423,3 +424,24 @@ def test_markdown_from_the_page_cannot_inject_html():
     )
     assert "<script" not in out and "<img" not in out and "&lt;script&gt;" in out
     assert "<a" not in out and "javascript:" in out  # left as text, not a link
+
+
+def test_reddit_page_is_cleaned_to_post_and_comments():
+    page = (Path(__file__).parent / "fixtures" / "reddit-hermes.md").read_text()
+    _, content, _ = ks.render_note(reddit_bookmark(), FakeSharpSearch({0: page}).client())
+    assert "<li></li>" not in content
+    assert "<td>17.7 s</td>" in content and '<figure class="table"><table>' in content
+    assert "<h2>TL;DR</h2>\n<ul>\n<li>Hardware: RTX 4070 SUPER" in content
+    assert "<p>r/hermesagent · u/__smb · 6d ago</p>" in content
+    assert "<h2>Comments</h2>" in content
+    assert "Hermes summary of the discussion so far" in content and "I hope to find a post like this" in content
+    assert '<strong><a href="https://www.reddit.com/user/jiggygent/">jiggygent</a></strong> · ' in content
+    for noise in ("Skip to main content", "Showcase", ">Ad<", "Grand Theft Auto", "sparkasse", "Order Now",
+                  "Join the most real place", "Continue with", "By continuing", "Open comment sort options",
+                  "Controversial", "Reddit, Inc.", "Privacy Policy", "more repl", "Edited", "Top 1%", "Comments Section"):
+        assert noise not in content, noise
+
+
+def test_fix_markdown_leaves_code_blocks_alone():
+    md = "```\n-\n\nkeep\n| a | b\n```"
+    assert ks.fix_markdown(md) == md
