@@ -34,8 +34,10 @@ import sys
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
+from urllib.parse import urljoin
 
 import httpx
+from markdown_it import MarkdownIt
 
 log = logging.getLogger("karakeep_sync")
 
@@ -260,6 +262,28 @@ class SharpSearch:
         return markdown
 
 
+# Raw HTML in a page is escaped, and javascript:, data: and the like are no links.
+MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("table")
+
+
+def markdown_html(markdown: str, base_url: str) -> str:
+    """Markdown as Trilium text-note HTML, with links made absolute against base_url."""
+    tokens = MARKDOWN.parse(markdown)
+    for token in tokens:
+        for child in token.children or ():
+            for attr in ("href", "src"):
+                if child.attrGet(attr):
+                    child.attrSet(attr, urljoin(base_url, child.attrGet(attr)))
+    rendered = MARKDOWN.renderer.render(tokens, MARKDOWN.options, {})
+    # Trilium's editor wraps tables in a figure and needs a language on code blocks.
+    # With html off, these tags can only come from the renderer.
+    return (
+        rendered.replace("<table>", '<figure class="table"><table>')
+        .replace("</table>", "</table></figure>")
+        .replace("<pre><code>", '<pre><code class="language-text-plain">')
+    )
+
+
 # ---- Bookmark -> note ----
 
 def _day(timestamp: str | None) -> str:
@@ -316,12 +340,12 @@ def render_note(
         if REDDIT_POST.match(url):
             header.append(f"<p>{'<br>'.join(meta[:1])}</p>")  # Karakeep's author/publisher are the login wall's
             if reddit is None:
-                return title, "".join(header), labels
+                return title, "".join(header), labels + [("fetchedVia", "link-only")]
             try:
-                article = _paragraphs(reddit.fetch(url))
+                article = markdown_html(reddit.fetch(url), url)
             except (httpx.HTTPError, SharpSearchError, ValueError, KeyError) as exc:
                 log.warning("Reddit post %s unavailable via sharp-search: %s", url, exc)
-                return title, "".join(header), labels
+                return title, "".join(header), labels + [("fetchedVia", "link-only")]
             labels += [("fetchedOn", date.today().isoformat()), ("fetchedVia", "sharp-search")]
             return title, "".join(header) + "<hr>" + article, labels
         header.append(f"<p>{'<br>'.join(meta)}</p>")
@@ -332,7 +356,7 @@ def render_note(
                 ("fetchedVia", "karakeep"),
             ]
             return title, "".join(header) + "<hr>" + article, labels
-        return title, "".join(header), labels
+        return title, "".join(header), labels + [("fetchedVia", "link-only")]
 
     if kind == "text":
         text = content.get("text") or ""

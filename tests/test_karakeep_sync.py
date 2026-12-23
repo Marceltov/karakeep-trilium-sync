@@ -192,7 +192,7 @@ def test_failed_crawl_becomes_link_only_note():
     assert run(kk, tr) == 1
     (note,) = tr.created().values()
     assert 'href="https://example.com/b1"' in note["content"]
-    assert not any(name == "fetchedVia" for name, _ in note["labels"])
+    assert ("fetchedVia", "link-only") in note["labels"]
 
 
 def test_creates_folder_with_its_labels_when_missing():
@@ -353,7 +353,7 @@ def test_reddit_post_comes_from_sharp_search():
     assert fake.calls == ["initialize", "notifications/initialized", "tools/call"]
     assert "cookie preferences" not in content and "Log In" not in content
     assert "A post : selfhosted" not in content  # sharp-search's header is dropped; the note has title and link
-    assert content.endswith("<hr><p>Post **body** &amp; more</p><p>A comment</p>")
+    assert content.endswith("<hr><p>Post <strong>body</strong> &amp; more</p>\n<p>A comment</p>\n")
     assert ("fetchedVia", "sharp-search") in labels and ("sourceUrl", POST_URL) in labels
 
 
@@ -377,13 +377,13 @@ def test_long_reddit_post_is_fetched_in_chunks_and_initialized_once():
 def test_failed_reddit_fetch_becomes_link_only_note(chunk):
     _, content, labels = ks.render_note(reddit_bookmark(), FakeSharpSearch({0: chunk}).client())
     assert "<hr>" not in content and POST_URL in content and "Log In" not in content
-    assert not any(name == "fetchedVia" for name, _ in labels)
+    assert [v for n, v in labels if n == "fetchedVia"] == ["link-only"]
 
 
 def test_reddit_post_without_wrapper_from_older_sharp_search():
     fake = FakeSharpSearch({0: f"# A post\n{POST_URL}\n\nPost body"})
     _, content, labels = ks.render_note(reddit_bookmark(), fake.client())
-    assert content.endswith("<hr><p>Post body</p>")
+    assert content.endswith("<hr><p>Post body</p>\n")
     assert ("fetchedVia", "sharp-search") in labels
 
 
@@ -392,11 +392,34 @@ def test_unreachable_sharp_search_becomes_link_only_note():
         raise httpx.ConnectError("connection refused")
 
     client = ks.SharpSearch("http://sharp-search:8080/mcp", httpx.MockTransport(down))
-    _, content, _ = ks.render_note(reddit_bookmark(), client)
-    assert "<hr>" not in content and POST_URL in content
+    _, content, labels = ks.render_note(reddit_bookmark(), client)
+    assert "<hr>" not in content and POST_URL in content and ("fetchedVia", "link-only") in labels
 
 
 def test_reddit_without_sharp_search_is_a_link_only_note():
     _, content, labels = ks.render_note(reddit_bookmark("https://www.reddit.com/r/x/s/clJwh8lJvL"), None)
     assert "cookie preferences" not in content and "/r/x/s/clJwh8lJvL" in content
-    assert not any(name == "fetchedVia" for name, _ in labels)
+    assert [v for n, v in labels if n == "fetchedVia"] == ["link-only"]
+
+
+def test_markdown_becomes_trilium_html():
+    out = ks.markdown_html(
+        "**bold** [sub](/r/hermesagent/) [ext](https://example.com/a)\n\n- one\n- two\n\n"
+        "| a | b |\n|---|---|\n| 1 | 2 |\n\n```\ncode\n```\n",
+        "https://www.reddit.com/r/hermesagent/s/Q3gyCdSvZW",
+    )
+    assert "<strong>bold</strong>" in out
+    assert '<a href="https://www.reddit.com/r/hermesagent/">sub</a>' in out
+    assert '<a href="https://example.com/a">ext</a>' in out
+    assert "<ul>\n<li>one</li>\n<li>two</li>\n</ul>" in out
+    assert '<figure class="table"><table>' in out and "</table></figure>" in out
+    assert '<pre><code class="language-text-plain">code\n</code></pre>' in out
+
+
+def test_markdown_from_the_page_cannot_inject_html():
+    out = ks.markdown_html(
+        '<script>alert(1)</script>\n\n<img src=x onerror="alert(1)">\n\n[click](javascript:alert(1))',
+        POST_URL,
+    )
+    assert "<script" not in out and "<img" not in out and "&lt;script&gt;" in out
+    assert "<a" not in out and "javascript:" in out  # left as text, not a link

@@ -5,13 +5,22 @@ Each bookmark becomes one text note, titled with the bookmark's title (or the pa
 | Bookmark | Note content | Labels |
 |---|---|---|
 | Link, crawled | Source link, author, publisher and publish date, then the article as Karakeep extracted it | `#karakeepId`, `#sourceUrl`, `#fetchedOn` (crawl date), `#fetchedVia=karakeep` |
-| Link, crawl failed | Just the source link | `#karakeepId`, `#sourceUrl` |
+| Link, crawl failed | Just the source link | `#karakeepId`, `#sourceUrl`, `#fetchedVia=link-only` |
 | Link, still crawling | Nothing yet; retried on the next run | |
-| Reddit post | The post and its comments, fetched through sharp-search; just the link without it, see [Reddit](reddit.md) | `#karakeepId`, `#sourceUrl`, `#fetchedOn`, `#fetchedVia=sharp-search` |
+| Reddit post | The post and its comments, fetched through sharp-search, as formatted text; just the link without it, see [Reddit](reddit.md) | `#karakeepId`, `#sourceUrl`, `#fetchedOn`, `#fetchedVia=sharp-search`, or `#fetchedVia=link-only` |
 | Text | The text, as paragraphs | `#karakeepId`, `#sourceUrl` if set |
 | PDF or image | The text Karakeep extracted; the file stays in Karakeep | `#karakeepId`, `#sourceUrl` if set, `#fetchedOn`, `#fetchedVia=karakeep` |
 
 The bookmark's own note, if you wrote one, is quoted at the top. Images in the article stay links to their original URLs; nothing is downloaded into Trilium. Your `TRILIUM_NOTE_LABELS` are added after these labels.
+
+## Fetching a link-only note again
+
+A note labelled `#fetchedVia=link-only` holds just the link: Karakeep's crawl failed, or a Reddit post couldn't be fetched (sharp-search failed or `SHARP_SEARCH_URL` is not set). The sync doesn't retry it by itself. To fetch one again:
+
+1. In Trilium, find these notes with the search `#fetchedVia=link-only` and delete the one to refetch.
+2. In Karakeep, remove the done tag (`trilium-imported`) from its bookmark.
+
+The next run imports the bookmark again.
 
 Highlights and Karakeep's AI tags and summaries aren't copied.
 
