@@ -31,7 +31,7 @@ docker compose pull karakeep-trilium-sync && docker compose up -d karakeep-trili
 
 - The image runs as an unprivileged user, needs no volumes and opens no ports.
 - The Karakeep API key acts as your Karakeep user, and the ETAPI token has full access to Trilium. Keep both in a gitignored `.env`.
-- Your private Reddit feed URLs carry a key. The sync reads them from Karakeep and never logs them.
+- With `SHARP_SEARCH_URL` set, Reddit post URLs go to sharp-search, which fetches them from Reddit.
 
 ## Troubleshooting
 
@@ -44,5 +44,5 @@ docker compose pull karakeep-trilium-sync && docker compose up -d karakeep-trili
 | `run failed: Client error '404 Not Found'` for `…/etapi/notes/<id>` | `TRILIUM_PARENT_NOTE` doesn't exist. |
 | `TRILIUM_PARENT_SEARCH '…' must find one note, found 0` | No note carries that label, or more than one does. |
 | `run failed: … Name or service not known` | The container can't resolve Trilium or Karakeep: check the network, or use public URLs. |
-| `Reddit post … unavailable: HTTP 403` or `429` | Reddit refused; the bookmark is retried on the next run. Adding your [saved feed](reddit.md#import-everything-you-save-on-reddit) avoids this for posts you saved. |
+| `Reddit post … unavailable via sharp-search: …` | sharp-search is unreachable or couldn't read the post; the bookmark became a link-only note. See [Reddit](reddit.md). |
 | A bookmark never imports, with no error | Karakeep is still crawling it, or it already has the done tag. |

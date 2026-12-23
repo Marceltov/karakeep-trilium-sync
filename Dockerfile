@@ -16,11 +16,6 @@ RUN uv sync --frozen --no-dev
 
 FROM python:3.12-slim-bookworm
 
-# curl fetches Reddit posts: Reddit blocks Python's TLS client but serves curl.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 COPY karakeep_sync.py ./

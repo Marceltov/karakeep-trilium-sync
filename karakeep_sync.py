@@ -30,26 +30,23 @@ import logging
 import os
 import re
 import shlex
-import subprocess
 import sys
 import time
-import xml.etree.ElementTree as ET
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
+from urllib.parse import urljoin
 
 import httpx
+from markdown_it import MarkdownIt
 
 log = logging.getLogger("karakeep_sync")
 
 PAGE_SIZE = 50
 
 # Reddit serves crawlers a cookie/login wall (also for .json and old.reddit), so
-# Karakeep's capture of a Reddit post is useless. The post's Atom feed still
-# answers anonymously, with the post body and its comments.
+# Karakeep's capture of a Reddit post is useless. Reddit's feeds and API are
+# closed too, so posts come through sharp-search, which gets past the wall.
 REDDIT_POST = re.compile(r"^https?://(?:[a-z]+\.)?reddit\.com/r/[^/]+/(?:comments|s)/", re.I)
-REDDIT_USER_AGENT = "karakeep-trilium-sync/1.0 (personal notes importer)"
-ATOM = "{http://www.w3.org/2005/Atom}"
 
 
 # ---- Configuration ----
@@ -63,17 +60,6 @@ def parse_labels(spec: str) -> list[tuple[str, str]]:
         name, _, value = token[1:].partition("=")
         labels.append((name, value))
     return labels
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    value = os.environ.get(name, "").strip().lower()
-    if not value:
-        return default
-    if value in ("1", "true", "yes", "on"):
-        return True
-    if value in ("0", "false", "no", "off"):
-        return False
-    raise ValueError(f"{name} must be true or false, not {value!r}")
 
 
 def _required_env(name: str) -> str:
@@ -97,7 +83,7 @@ class Config:
     folder: str = ""                      # strftime path below the parent, e.g. %Y or %Y/%m
     folder_labels: str = ""               # labels for new folders; {name} = folder title
     note_labels: str = ""                 # extra labels on every imported note
-    reddit: bool = True                   # fetch Reddit posts from Reddit's feeds
+    sharp_search_url: str = ""            # sharp-search's MCP endpoint, for Reddit posts
     interval: int = 900                   # seconds between runs; 0 = run once
 
     @classmethod
@@ -116,7 +102,7 @@ class Config:
             folder=env("TRILIUM_FOLDER", "").strip("/"),
             folder_labels=env("TRILIUM_FOLDER_LABELS", ""),
             note_labels=env("TRILIUM_NOTE_LABELS", ""),
-            reddit=_env_bool("REDDIT_FEEDS", True),
+            sharp_search_url=env("SHARP_SEARCH_URL", "").strip(),
             interval=int(env("SYNC_INTERVAL", cls.interval)),
         )
         cfg.validate()
@@ -194,133 +180,223 @@ def mark_done(kk: httpx.Client, bookmark_id: str, done_tag: str) -> None:
     ).raise_for_status()
 
 
-# ---- Reddit ----
+# ---- Reddit, via sharp-search ----
 
-class RedditError(Exception):
+class SharpSearchError(Exception):
     pass
 
 
-# (url, follow_redirects) -> (status, body, {"location", "x-ratelimit-reset"})
-Fetch = Callable[[str, bool], tuple[int, str, dict[str, str]]]
+# The fetch tool's text: the page wrapped in untrusted-web-content tags, and a
+# trailer when the page continues in another chunk.
+UNTRUSTED = re.compile(r"\A<untrusted-web-content>\n\n(.*)\n\n</untrusted-web-content>\Z", re.S)
+CONTINUES = re.compile(r"\n\n\[Characters \d+-(\d+) of \d+\. Use offset=\d+ to continue\]\Z")
+PAGE_HEADER = re.compile(r"\A(?:# .*\n)?\S+(?:\n\n|\Z)")  # "# title\nurl", already on the note
+MAX_CHUNKS = 10  # shortcut: a page over 10 chunks (400,000 characters) is cut off; raise if posts get that long
 
 
-def curl_fetch(url: str, follow_redirects: bool = True) -> tuple[int, str, dict[str, str]]:
-    """GET via curl. Reddit answers Python's TLS client with "403 Blocked" even
-    with curl's exact headers, but serves curl, which the image ships."""
-    if not url.startswith(("https://", "http://")):
-        raise RedditError("not an http(s) URL")
-    cmd = [
-        "curl", "-sS", "--max-time", "30", "-A", REDDIT_USER_AGENT,
-        "-w", "\n%{http_code}\t%{redirect_url}\t%header{x-ratelimit-reset}",
-    ]
-    if follow_redirects:
-        cmd.append("-L")
-    try:
-        out = subprocess.run(cmd + ["--url", url], capture_output=True, check=True, timeout=40)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        raise RedditError(f"curl failed: {exc}") from None  # no URL: feed URLs carry a key
-    body, _, trailer = out.stdout.decode("utf-8", "replace").rpartition("\n")
-    code, location, reset = (trailer.split("\t") + ["", ""])[:3]
-    return int(code), body, {"location": location, "x-ratelimit-reset": reset}
+class SharpSearch:
+    """Reads pages through sharp-search's fetch tool (github.com/Belluxx/sharp-search).
 
-
-REDDIT_POST_ID = re.compile(r"/comments/([a-z0-9]+)", re.I)
-
-
-def _post_id(url: str) -> str | None:
-    match = REDDIT_POST_ID.search(url)
-    return match.group(1).lower() if match else None
-
-
-def _entries(feed_xml: str) -> list[tuple[str, str, str]]:
-    """(link, author, content html) for each entry of a Reddit Atom feed."""
-    return [
-        (
-            (entry.find(f"{ATOM}link").get("href") if entry.find(f"{ATOM}link") is not None else ""),
-            entry.findtext(f"{ATOM}author/{ATOM}name") or "[deleted]",
-            entry.findtext(f"{ATOM}content") or "",
-        )
-        for entry in ET.fromstring(feed_xml).findall(f"{ATOM}entry")
-    ]
-
-
-def _post_html(author: str, body: str) -> str:
-    return f"<h2>Post by {html.escape(author)}</h2>{body}"
-
-
-def _render_post_feed(feed_xml: str) -> str:
-    entries = _entries(feed_xml)
-    if not entries:
-        raise ValueError("Reddit feed has no entries")
-    (_, author, body), comments = entries[0], entries[1:]
-    parts = [_post_html(author, body)]
-    if comments:
-        parts.append("<h2>Comments</h2>")
-        parts += [f"<h3>{html.escape(a)}</h3>{b}" for _, a, b in comments]
-    return "".join(parts)
-
-
-class RedditSource:
-    """Gets Reddit posts' text without hitting Reddit's crawler login wall.
-
-    First choice: the user's private Reddit feeds that Karakeep subscribes to
-    (e.g. saved.rss?feed=<key>). Their URLs carry the feed key, so Reddit serves
-    them, and each entry holds the post body. They are fetched once per run, and
-    only if a Reddit bookmark is being imported. Fallback for posts not in those
-    feeds (older saves, links shared from the app): the post's own .rss, which
-    adds comments but has a tiny anonymous rate limit.
+    A minimal MCP client over Streamable HTTP: initialize once, then tools/call.
+    The server answers each POST with one JSON message. It refuses any Origin
+    but localhost, so none is sent.
     """
 
-    def __init__(self, kk: httpx.Client, fetch: Fetch = curl_fetch):
-        self.kk = kk
-        self.fetch = fetch
-        self._feed_posts: dict[str, str] | None = None
+    def __init__(self, url: str, transport: httpx.BaseTransport | None = None):
+        self.url = url
+        self.http = httpx.Client(timeout=120, transport=transport)
+        self.session: str | None = None
+        self.ids = 0
+        self.ready = False
 
-    def _get(self, url: str) -> str:
-        status, body, headers = self.fetch(url, True)
-        if status == 429:  # small per-IP budget that resets within a minute
-            time.sleep(min(int(headers.get("x-ratelimit-reset") or 30), 60) + 1)
-            status, body, headers = self.fetch(url, True)
-        if status != 200:
-            raise RedditError(f"HTTP {status}")
-        return body
+    def _post(self, method: str, params: dict, notify: bool = False) -> dict:
+        message = {"jsonrpc": "2.0", "method": method, "params": params}
+        if not notify:
+            self.ids += 1
+            message["id"] = self.ids
+        headers = {"Accept": "application/json, text/event-stream"}
+        if self.session:
+            headers["Mcp-Session-Id"] = self.session
+        resp = self.http.post(self.url, json=message, headers=headers).raise_for_status()
+        self.session = resp.headers.get("mcp-session-id", self.session)
+        if notify:
+            return {}
+        body = resp.json()
+        if "error" in body:
+            raise SharpSearchError(body["error"].get("message", "MCP error"))
+        return body["result"]
 
-    def feed_posts(self) -> dict[str, str]:
-        if self._feed_posts is None:
-            self._feed_posts = {}
-            try:
-                feeds = self.kk.get("/feeds").raise_for_status().json()["feeds"]
-            except httpx.HTTPError as exc:
-                log.warning("could not list Karakeep feeds: %s", exc)
-                feeds = []
-            for feed in feeds:
-                if not feed.get("enabled", True) or "reddit.com" not in feed["url"]:
-                    continue
-                try:
-                    for link, author, body in _entries(self._get(feed["url"])):
-                        if (post_id := _post_id(link)) and body:
-                            self._feed_posts[post_id] = _post_html(author, body)
-                except (RedditError, ET.ParseError) as exc:
-                    log.warning("Reddit feed %r unavailable: %s", feed.get("name"), exc)
-        return self._feed_posts
+    def _chunk(self, url: str, offset: int) -> str:
+        if not self.ready:
+            self._post("initialize", {
+                "protocolVersion": "2025-11-25", "capabilities": {},
+                "clientInfo": {"name": "karakeep-trilium-sync", "version": "1.0"},
+            })
+            self._post("notifications/initialized", {}, notify=True)
+            self.ready = True
+        result = self._post("tools/call", {"name": "fetch", "arguments": {"url": url, "offset": offset}})
+        text = "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
+        if result.get("isError"):
+            raise SharpSearchError(text or "fetch failed")
+        return text
 
-    def capture(self, url: str) -> tuple[str, str] | None:
-        """(html, fetchedVia) for a post, or None if Reddit refused."""
-        if (post_id := _post_id(url)) and post_id in self.feed_posts():
-            return self.feed_posts()[post_id], "reddit-feed"
-        try:
-            if "/s/" in url:  # app share link: resolve to the canonical post URL
-                status, _, headers = self.fetch(url, False)
-                url = headers.get("location", "")
-                if not REDDIT_POST.match(url):
-                    raise RedditError(f"share link did not resolve to a post: HTTP {status}")
-                if (post_id := _post_id(url)) and post_id in self.feed_posts():
-                    return self.feed_posts()[post_id], "reddit-feed"
-            feed_url = url.split("?")[0].rstrip("/") + "/.rss"
-            return _render_post_feed(self._get(feed_url)), "reddit-post-feed"
-        except (RedditError, ET.ParseError, ValueError) as exc:
-            log.warning("Reddit post %s unavailable: %s", url, exc)
-            return None
+    def fetch(self, url: str) -> str:
+        """The page as Markdown, without sharp-search's wrapper and header."""
+        parts, offset = [], 0
+        for _ in range(MAX_CHUNKS):
+            text = self._chunk(url, offset)
+            more = CONTINUES.search(text)
+            body = text[: more.start()] if more else text
+            if body.endswith("(the page has no text)"):
+                raise SharpSearchError("fetch returned no page text")
+            # Releases before upstream PR #5 send the page without the wrapper.
+            page = UNTRUSTED.match(body)
+            body = page.group(1) if page else body
+            parts.append(body if offset else PAGE_HEADER.sub("", body, count=1))
+            if not more:
+                break
+            offset = int(more.group(1))
+        markdown = "".join(parts).strip()
+        if not markdown:
+            raise SharpSearchError("fetch returned no page text")
+        return fix_markdown(markdown)
+
+
+def fix_markdown(markdown: str) -> str:
+    """Repairs lists and tables in sharp-search's Markdown.
+
+    shortcut: works around https://github.com/Belluxx/sharp-search/issues/9; drop when fixed upstream.
+    A list item comes out as "-", a blank line and its paragraph; a table as
+    "| a | b" rows without the separator row and the closing pipe.
+    """
+    lines, out, fence, i = markdown.split("\n"), [], False, 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("```"):
+            fence = not fence
+        if not fence and line.strip() == "-":
+            text = lines[i + 2] if i + 2 < len(lines) and not lines[i + 1].strip() else ""
+            if text.strip() and not text.startswith(("-", "#", "|", "```")):
+                if len(out) >= 2 and not out[-1] and out[-2].startswith("- "):
+                    out.pop()  # keep consecutive items as one tight list
+                out.append(f"- {text}")
+                i += 3
+            else:
+                i += 1  # a "-" without a paragraph of its own is dropped
+            continue
+        if not fence and line.startswith("| "):
+            rows = []
+            while i < len(lines) and lines[i].startswith("| "):
+                row = lines[i].rstrip()
+                rows.append(row if row.endswith("|") else row + " |")
+                i += 1
+            out += [rows[0], "|" + " --- |" * (rows[0].count("|") - 1), *rows[1:]]
+            continue
+        out.append(line)
+        i += 1
+    return "\n".join(out)
+
+
+def _blocks(markdown: str) -> list[str]:
+    """The Markdown's blocks, split at blank lines outside code fences."""
+    blocks, current, fence = [], [], False
+    for line in markdown.split("\n"):
+        if line.startswith("```"):
+            fence = not fence
+        if line.strip() or fence:
+            current.append(line)
+        elif current:
+            blocks.append("\n".join(current))
+            current = []
+    if current:
+        blocks.append("\n".join(current))
+    return blocks
+
+
+# shortcut: matches Reddit's page layout as of 2026-12; breaks when Reddit changes it.
+SUBREDDIT = re.compile(r"\[r/[^\]]+\]\(/r/[^)]+\)")
+USER = re.compile(r"\[(?:u/)?([^\]]+)\]\(/user/[^)]+\)")
+AGE = re.compile(r"\d+\s*\w+ ago")
+COMMENT_AGE = re.compile(r"(\[\d+\s*\w+ ago\]\([^)]+\))(?:\s+Edited\s.*)?")
+FLAIR = re.compile(r"\[[^\]]*\]\([^)]*\?f=flair_name[^)]*\)")
+NOISE = re.compile(
+    r"\[[Mm]ore repl(?:y|ies)\]\([^)]*\)"  # links to load more replies
+    r"|Top \d+% \w+"  # user flair such as "Top 1% Commenter"
+    r"|Moderator Announcement.*"
+)
+SORT_MENU = {"Best", "Top", "New", "Controversial", "Old", "Q&A", "Open comment sort options", "View More"}
+
+
+def clean_reddit_markdown(markdown: str) -> str:
+    """A Reddit page down to the post and its comments, without the site around them."""
+    blocks = [b.strip() for b in _blocks(markdown)]
+    title = next((i for i, b in enumerate(blocks) if b.startswith("# ")), None)
+    if title is None:
+        return markdown
+    byline = [f"r/{b[3:b.index(']')]}" for b in blocks[:title] if SUBREDDIT.fullmatch(b)]
+    byline += [f"u/{m[1]}" for b in blocks[:title] if (m := USER.fullmatch(b))]
+    byline += [b for b in blocks[:title] if AGE.fullmatch(b)]
+    out = ["# " + blocks[title][1:].strip(), " · ".join(byline)]
+    rest = blocks[title + 1:]
+    if rest and FLAIR.fullmatch(rest[0]):
+        rest = rest[1:]
+    skipping = None  # "ad", "login" or "automod": drop blocks until that part ends
+    i = 0
+    while i < len(rest):
+        block, i = rest[i], i + 1
+        author = USER.fullmatch(block)
+        age = COMMENT_AGE.fullmatch(rest[i]) if author and i < len(rest) else None
+        if skipping == "ad" and (author or block in SORT_MENU or block.startswith("#")):
+            skipping = None
+        if skipping == "login" and block.startswith("By continuing"):
+            skipping = None
+            continue
+        if skipping == "automod" and age:
+            skipping = None
+        if skipping:
+            continue
+        if block.startswith("• [Ad]("):
+            if out and USER.fullmatch(out[-1]):
+                out.pop()  # the advertiser
+            skipping = "ad"
+        elif block == "Join the most real place on the internet":
+            skipping = "login"
+        elif age and author[1] == "AutoModerator":
+            skipping, i = "automod", i + 1
+        elif age:
+            out.append(f"**{block}** · {age[1]}")
+            i += 1
+        elif re.fullmatch(r"#+\s*Comments Section", block):
+            out.append("## Comments")
+        elif not (
+            NOISE.fullmatch(block)
+            or "[Reddit, Inc. ©" in block  # the sidebar and footer links
+            or all(line.removeprefix("- ").strip() in SORT_MENU for line in block.split("\n"))
+        ):
+            out.append(block)
+    return "\n\n".join(b for b in out if b)
+
+
+# Raw HTML in a page is escaped, and javascript:, data: and the like are no links.
+MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("table")
+
+
+def markdown_html(markdown: str, base_url: str) -> str:
+    """Markdown as Trilium text-note HTML, with links made absolute against base_url."""
+    tokens = MARKDOWN.parse(markdown)
+    for token in tokens:
+        for child in token.children or ():
+            for attr in ("href", "src"):
+                if child.attrGet(attr):
+                    child.attrSet(attr, urljoin(base_url, child.attrGet(attr)))
+    rendered = MARKDOWN.renderer.render(tokens, MARKDOWN.options, {})
+    # Trilium's editor wraps tables in a figure and needs a language on code blocks.
+    # With html off, these tags can only come from the renderer.
+    return (
+        rendered.replace("<table>", '<figure class="table"><table>')
+        .replace("</table>", "</table></figure>")
+        .replace("<pre><code>", '<pre><code class="language-text-plain">')
+    )
 
 
 # ---- Bookmark -> note ----
@@ -344,15 +420,15 @@ def _link(url: str) -> str:
 
 
 def render_note(
-    bookmark: dict, reddit: RedditSource | None = None
+    bookmark: dict, reddit: SharpSearch | None = None
 ) -> tuple[str, str, list[tuple[str, str]]] | None:
     """(title, html, labels) for a bookmark, or None if it isn't ready yet.
 
     A link whose crawl is still pending is retried on the next run. A link whose
     crawl produced no article becomes a note holding just the link. A Reddit
-    post is taken from Reddit's feeds (see RedditSource) instead of Karakeep's
-    capture, which is a login wall; if Reddit refuses, the bookmark waits for
-    the next run.
+    post is fetched through sharp-search instead of Karakeep's capture, which is
+    a login wall; without sharp-search, or if its fetch fails, the post becomes a
+    link-only note.
     """
     content = bookmark.get("content") or {}
     kind = content.get("type")
@@ -376,13 +452,16 @@ def render_note(
                 meta.append(f"{label}: {html.escape(content[key])}")
         if content.get("datePublished"):
             meta.append(f"Published: {_day(content['datePublished'])}")
-        if REDDIT_POST.match(url) and reddit is not None:
+        if REDDIT_POST.match(url):
             header.append(f"<p>{'<br>'.join(meta[:1])}</p>")  # Karakeep's author/publisher are the login wall's
-            captured = reddit.capture(url)
-            if captured is None:
-                return None
-            article, via = captured
-            labels += [("fetchedOn", date.today().isoformat()), ("fetchedVia", via)]
+            if reddit is None:
+                return title, "".join(header), labels + [("fetchedVia", "link-only")]
+            try:
+                article = markdown_html(clean_reddit_markdown(reddit.fetch(url)), url)
+            except (httpx.HTTPError, SharpSearchError, ValueError, KeyError) as exc:
+                log.warning("Reddit post %s unavailable via sharp-search: %s", url, exc)
+                return title, "".join(header), labels + [("fetchedVia", "link-only")]
+            labels += [("fetchedOn", date.today().isoformat()), ("fetchedVia", "sharp-search")]
             return title, "".join(header) + "<hr>" + article, labels
         header.append(f"<p>{'<br>'.join(meta)}</p>")
         article = content.get("htmlContent")
@@ -392,7 +471,7 @@ def render_note(
                 ("fetchedVia", "karakeep"),
             ]
             return title, "".join(header) + "<hr>" + article, labels
-        return title, "".join(header), labels
+        return title, "".join(header), labels + [("fetchedVia", "link-only")]
 
     if kind == "text":
         text = content.get("text") or ""
@@ -491,7 +570,7 @@ def already_imported(tr: httpx.Client, parent_id: str, bookmark_id: str) -> bool
 # ---- One run ----
 
 def sync_once(
-    kk: httpx.Client, tr: httpx.Client, cfg: Config, reddit_fetch: Fetch = curl_fetch
+    kk: httpx.Client, tr: httpx.Client, cfg: Config, reddit: SharpSearch | None = None
 ) -> int:
     """Import every pending bookmark; return how many notes were created."""
     bookmarks = pending_bookmarks(kk, cfg)
@@ -501,7 +580,6 @@ def sync_once(
         return 0
     parent_id = resolve_parent(tr, cfg)
     folders = Folders(tr, cfg, parent_id)
-    reddit = RedditSource(kk, reddit_fetch) if cfg.reddit else None
     extra_labels = parse_labels(cfg.note_labels)
     created = 0
     for bookmark in bookmarks:
@@ -534,10 +612,11 @@ def main() -> None:
     except ValueError as exc:
         log.error("invalid configuration: %s", exc)
         sys.exit(2)
+    reddit = SharpSearch(cfg.sharp_search_url) if cfg.sharp_search_url else None
     with karakeep_client(cfg) as kk, trilium_client(cfg) as tr:
         while True:
             try:
-                count = sync_once(kk, tr, cfg)
+                count = sync_once(kk, tr, cfg, reddit)
                 log.info("run finished: %d new note(s)", count)
             except (httpx.HTTPError, RuntimeError) as exc:
                 log.error("run failed: %s", exc)

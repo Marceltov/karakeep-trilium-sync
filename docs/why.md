@@ -20,14 +20,12 @@ config:
 ---
 flowchart LR
   you["<img src='../icons/you.svg' width='40' height='40'><br>Me<br>browser, phone"]
-  reddit["<img src='../icons/reddit.svg' width='40' height='40'><br>Reddit saves"]
   karakeep["<img src='../icons/karakeep.svg' width='40' height='40'><br>Karakeep"]
   sync["<img src='../logo.svg' width='48' height='48'><br>karakeep-trilium-sync"]
   trilium["<img src='../icons/trilium.svg' width='40' height='40'><br>Trilium<br>Sources / 2026"]
   mcp["<img src='../icons/mcp.svg' width='40' height='40'><br>trilium-mcp"]
   claude["<img src='../icons/claude.svg' width='40' height='40'><br>Claude<br>with trilium-plugin"]
   you -- "save + tag" --> karakeep
-  reddit -. "RSS + rule" .-> karakeep
   karakeep -- "tagged bookmarks" --> sync
   sync -- "source notes" --> trilium
   claude -- "ingest" --> mcp
@@ -44,7 +42,7 @@ flowchart LR
 
 ## From a bookmark to a wiki page
 
-1. **Collect.** When something is worth keeping, I save it to Karakeep and tag it `trilium`: in the browser with the extension, on the phone through the share sheet. Posts I save on Reddit need no extra step: Karakeep follows my private saved-posts feed, and a rule tags every post from it `trilium` ([how](reddit.md#import-everything-you-save-on-reddit)).
+1. **Collect.** When something is worth keeping, I save it to Karakeep and tag it `trilium`: in the browser with the extension, on the phone through the share sheet. Reddit posts I share to Karakeep from the app; the sync fetches them through sharp-search ([how](reddit.md)).
 2. **Sync.** Within 15 minutes the sync turns the bookmark into a source note under *Sources/2026*, with the article text and the labels `#sourceUrl`, `#fetchedOn` and `#fetchedVia`. In Karakeep the bookmark is now tagged `trilium-imported`.
 3. **Ingest.** To process them, I tell Claude "ingest the new sources". The skill reads the schema note, works through the sources it hasn't ingested yet and writes or updates the summary, concept and entity pages. New pages start as drafts marked AI-assisted, and the sources themselves stay untouched.
 4. **Use.** Instead of searching my bookmarks, I can ask the wiki, e.g. "what do I know about VLANs?", and Claude answers from its pages.

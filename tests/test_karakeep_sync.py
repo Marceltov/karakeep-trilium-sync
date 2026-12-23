@@ -2,6 +2,7 @@
 
 import json
 from datetime import date
+from pathlib import Path
 
 import httpx
 import pytest
@@ -33,9 +34,8 @@ def link_bookmark(bid, **content):
 
 
 class FakeKarakeep:
-    def __init__(self, bookmarks, tags=("wiki",), feeds=(), lists=()):
+    def __init__(self, bookmarks, tags=("wiki",), lists=()):
         self.bookmarks = bookmarks
-        self.feeds = list(feeds)
         self.tags = [{"id": f"t-{n}", "name": n} for n in tags]
         self.lists = [{"id": f"l-{n}", "name": n} for n in lists]
         self.attached = []
@@ -55,8 +55,6 @@ class FakeKarakeep:
             })
         if path == "/lists":
             return httpx.Response(200, json={"lists": self.lists})
-        if path == "/feeds":
-            return httpx.Response(200, json={"feeds": self.feeds})
         if path in ("/tags/t-wiki/bookmarks", "/lists/l-reading/bookmarks"):
             return self._page(request)
         if request.method == "POST" and path.endswith("/tags"):
@@ -134,10 +132,7 @@ def run(kk_fake, tr_fake, **overrides):
                       transport=httpx.MockTransport(kk_fake.handler))
     tr = httpx.Client(base_url="http://trilium/etapi", headers={"Authorization": "etapi-token"},
                       transport=httpx.MockTransport(tr_fake.handler))
-    def no_network(url, follow_redirects):
-        raise AssertionError(f"unexpected Reddit fetch: {url}")
-
-    return ks.sync_once(kk, tr, cfg, no_network)
+    return ks.sync_once(kk, tr, cfg)
 
 
 def test_imports_link_bookmarks_across_pages_into_year_folder():
@@ -198,7 +193,7 @@ def test_failed_crawl_becomes_link_only_note():
     assert run(kk, tr) == 1
     (note,) = tr.created().values()
     assert 'href="https://example.com/b1"' in note["content"]
-    assert not any(name == "fetchedVia" for name, _ in note["labels"])
+    assert ("fetchedVia", "link-only") in note["labels"]
 
 
 def test_creates_folder_with_its_labels_when_missing():
@@ -267,18 +262,18 @@ def test_config_from_env(monkeypatch):
     for k, v in {
         "KARAKEEP_API_ADDR": "https://kk.example/", "KARAKEEP_API_KEY": "k",
         "TRILIUM_ETAPI_TOKEN": "t", "TRILIUM_SERVER_URL": "http://tr:8080",
-        "TRILIUM_FOLDER": "/%Y/", "REDDIT_FEEDS": "false", "SYNC_INTERVAL": "0",
+        "TRILIUM_FOLDER": "/%Y/", "SHARP_SEARCH_URL": "http://sharp-search:8080/mcp", "SYNC_INTERVAL": "0",
     }.items():
         monkeypatch.setenv(k, v)
     cfg = ks.Config.from_env()
     assert cfg.karakeep_addr == "https://kk.example"
     assert cfg.etapi_url == "http://tr:8080/etapi"
     assert (cfg.tag, cfg.done_tag, cfg.parent_note) == ("trilium", "trilium-imported", "root")
-    assert cfg.folder == "%Y" and cfg.reddit is False and cfg.interval == 0
+    assert cfg.folder == "%Y" and cfg.sharp_search_url == "http://sharp-search:8080/mcp" and cfg.interval == 0
 
 
 @pytest.mark.parametrize("env", [
-    {"KARAKEEP_API_KEY": ""}, {"TRILIUM_NOTE_LABELS": "unread"}, {"REDDIT_FEEDS": "maybe"},
+    {"KARAKEEP_API_KEY": ""}, {"TRILIUM_NOTE_LABELS": "unread"},
 ])
 def test_bad_config_is_rejected(monkeypatch, env):
     base = {"KARAKEEP_API_ADDR": "https://kk", "KARAKEEP_API_KEY": "k", "TRILIUM_ETAPI_TOKEN": "t"}
@@ -312,39 +307,40 @@ def test_unknown_content_type_skipped():
     assert ks.render_note({"id": "u1", "content": {"type": "unknown"}}) is None
 
 
-def test_reddit_disabled_keeps_karakeeps_capture():
-    bm = link_bookmark("r1", url="https://www.reddit.com/r/x/comments/abc/t/")
-    _, content, labels = ks.render_note(bm, None)
-    assert "Body of r1" in content and ("fetchedVia", "karakeep") in labels
-
-
-REDDIT_FEED = """<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom">
-<title>A post : selfhosted</title>
-<entry><author><name>/u/op</name></author><link href="https://www.reddit.com/r/selfhosted/comments/abc123/a_post/"/><content type="html">&lt;div class="md"&gt;&lt;p&gt;Post body&lt;/p&gt;&lt;/div&gt;</content></entry>
-<entry><author><name>/u/commenter</name></author><link href="https://www.reddit.com/r/selfhosted/comments/abc123/a_post/c1/"/><content type="html">&lt;p&gt;Nice &amp;amp; useful&lt;/p&gt;</content></entry>
-</feed>"""
-SAVED_FEED = """<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom">
-<entry><author><name>/u/op</name></author><link href="https://www.reddit.com/r/selfhosted/comments/abc123/a_post/"/><content type="html">&lt;p&gt;Saved body&lt;/p&gt;</content></entry>
-<entry><author><name>/u/other</name></author><link href="https://www.reddit.com/r/homelab/comments/zzz999/other/"/><content type="html">&lt;p&gt;Other&lt;/p&gt;</content></entry>
-</feed>"""
-SAVED_URL = "https://www.reddit.com/saved.rss?feed=secret&user=me"
 POST_URL = "https://www.reddit.com/r/selfhosted/comments/abc123/a_post/"
 
 
-def reddit_source(handler, feeds=()):
-    kk = FakeKarakeep([], feeds=feeds)
-    kk_client = httpx.Client(base_url="http://kk/api/v1", headers={"Authorization": "Bearer kk-key"},
-                             transport=httpx.MockTransport(kk.handler))
-    def fetch(url, follow_redirects):
-        resp = handler(httpx.Request("GET", url))
-        if follow_redirects and resp.status_code in (301, 302):
-            resp = handler(httpx.Request("GET", resp.headers["location"]))
-        return resp.status_code, resp.text, {
-            "location": resp.headers.get("location", ""),
-            "x-ratelimit-reset": resp.headers.get("x-ratelimit-reset", ""),
-        }
+def wrapped(text):
+    return f"<untrusted-web-content>\n\n{text}\n\n</untrusted-web-content>"
 
-    return ks.RedditSource(kk_client, fetch)
+
+class FakeSharpSearch:
+    """sharp-search's MCP endpoint: one JSON answer per POST, refuses foreign origins."""
+
+    def __init__(self, chunks):
+        self.chunks = chunks  # offset -> tool result text, or an exception to raise
+        self.calls = []
+
+    def handler(self, request):
+        assert request.url.path == "/mcp" and "origin" not in request.headers
+        message = json.loads(request.content)
+        method = message["method"]
+        self.calls.append(method)
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": {}})
+        args = message["params"]["arguments"]
+        assert message["params"]["name"] == "fetch" and args["url"] == POST_URL
+        chunk = self.chunks[args.get("offset", 0)]
+        if isinstance(chunk, Exception):
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": {
+                "content": [{"type": "text", "text": str(chunk)}], "isError": True}})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": {
+            "content": [{"type": "text", "text": chunk}]}})
+
+    def client(self):
+        return ks.SharpSearch("http://sharp-search:8080/mcp", httpx.MockTransport(self.handler))
 
 
 def reddit_bookmark(url=POST_URL):
@@ -352,75 +348,100 @@ def reddit_bookmark(url=POST_URL):
                          htmlContent="<p>Let us know your cookie preferences</p>")
 
 
-def test_reddit_post_comes_from_saved_feed_first():
-    seen = []
-
-    def handler(request):
-        seen.append(str(request.url))
-        return httpx.Response(200, text=SAVED_FEED)
-
-    source = reddit_source(handler, feeds=[{"id": "f1", "name": "Reddit", "url": SAVED_URL, "enabled": True}])
-    title, content, labels = ks.render_note(reddit_bookmark(), source)
-    assert seen == [SAVED_URL]
+def test_reddit_post_comes_from_sharp_search():
+    fake = FakeSharpSearch({0: wrapped(f"# A post : selfhosted\n{POST_URL}\n\nPost **body** & more\n\nA comment")})
+    title, content, labels = ks.render_note(reddit_bookmark(), fake.client())
+    assert fake.calls == ["initialize", "notifications/initialized", "tools/call"]
     assert "cookie preferences" not in content and "Log In" not in content
-    assert "<h2>Post by /u/op</h2><p>Saved body</p>" in content
-    assert ("fetchedVia", "reddit-feed") in labels
-    # The saved feed is fetched once per run, however many posts use it.
-    ks.render_note(reddit_bookmark("https://www.reddit.com/r/homelab/comments/zzz999/other/"), source)
-    assert seen == [SAVED_URL]
+    assert "A post : selfhosted" not in content  # sharp-search's header is dropped; the note has title and link
+    assert content.endswith("<hr><p>Post <strong>body</strong> &amp; more</p>\n<p>A comment</p>\n")
+    assert ("fetchedVia", "sharp-search") in labels and ("sourceUrl", POST_URL) in labels
 
 
-def test_non_reddit_feeds_are_ignored():
-    def handler(request):
-        assert str(request.url) == POST_URL + ".rss"
-        return httpx.Response(200, text=REDDIT_FEED)
-
-    source = reddit_source(handler, feeds=[{"id": "f2", "name": "HN", "url": "https://hnrss.org/newest", "enabled": True}])
-    _, content, _ = ks.render_note(reddit_bookmark(), source)
-    assert "Post body" in content
-
-
-def test_post_missing_from_saved_feed_uses_its_own_feed_with_comments():
-    def handler(request):
-        if str(request.url) == SAVED_URL:
-            return httpx.Response(200, text=SAVED_FEED.replace("abc123", "nothere"))
-        assert str(request.url) == POST_URL + ".rss"
-        return httpx.Response(200, text=REDDIT_FEED)
-
-    source = reddit_source(handler, feeds=[{"id": "f1", "name": "Reddit", "url": SAVED_URL, "enabled": True}])
-    _, content, labels = ks.render_note(reddit_bookmark(), source)
-    assert '<h2>Post by /u/op</h2><div class="md"><p>Post body</p></div>' in content
-    assert "<h3>/u/commenter</h3><p>Nice &amp; useful</p>" in content
-    assert ("fetchedVia", "reddit-post-feed") in labels
+def test_long_reddit_post_is_fetched_in_chunks_and_initialized_once():
+    fake = FakeSharpSearch({
+        0: wrapped(f"# A post\n{POST_URL}\n\nFirst part ") + "\n\n[Characters 0-40000 of 50000. Use offset=40000 to continue]",
+        40000: wrapped("second part"),
+    })
+    client = fake.client()
+    _, content, _ = ks.render_note(reddit_bookmark(), client)
+    assert "<p>First part second part</p>" in content
+    ks.render_note(reddit_bookmark(), client)
+    assert fake.calls.count("initialize") == 1
 
 
-def test_reddit_share_link_is_resolved_first():
-    def handler(request):
-        if "/s/" in request.url.path:
-            return httpx.Response(301, headers={"location": POST_URL + "?share_id=x&utm_source=share"})
-        assert str(request.url) == POST_URL + ".rss"
-        return httpx.Response(200, text=REDDIT_FEED)
-
-    _, content, _ = ks.render_note(
-        reddit_bookmark("https://www.reddit.com/r/selfhosted/s/clJwh8lJvL"), reddit_source(handler))
-    assert "Post body" in content
-
-
-def test_reddit_refusal_waits_for_next_run():
-    source = reddit_source(lambda request: httpx.Response(403, text="blocked"),
-                           feeds=[{"id": "f1", "name": "Reddit", "url": SAVED_URL, "enabled": True}])
-    assert ks.render_note(reddit_bookmark(), source) is None
+@pytest.mark.parametrize("chunk", [
+    RuntimeError("Reddit blocked the request"),
+    wrapped(f"# A post\n{POST_URL}") + "\n\n(the page has no text)",
+    f"# A post\n{POST_URL}\n\n(the page has no text)",
+])
+def test_failed_reddit_fetch_becomes_link_only_note(chunk):
+    _, content, labels = ks.render_note(reddit_bookmark(), FakeSharpSearch({0: chunk}).client())
+    assert "<hr>" not in content and POST_URL in content and "Log In" not in content
+    assert [v for n, v in labels if n == "fetchedVia"] == ["link-only"]
 
 
-def test_reddit_rate_limit_is_retried_once(monkeypatch):
-    monkeypatch.setattr(ks.time, "sleep", lambda s: None)
-    calls = []
+def test_reddit_post_without_wrapper_from_older_sharp_search():
+    fake = FakeSharpSearch({0: f"# A post\n{POST_URL}\n\nPost body"})
+    _, content, labels = ks.render_note(reddit_bookmark(), fake.client())
+    assert content.endswith("<hr><p>Post body</p>\n")
+    assert ("fetchedVia", "sharp-search") in labels
 
-    def handler(request):
-        calls.append(1)
-        if len(calls) == 1:
-            return httpx.Response(429, headers={"x-ratelimit-reset": "5"})
-        return httpx.Response(200, text=REDDIT_FEED)
 
-    _, content, _ = ks.render_note(reddit_bookmark(), reddit_source(handler))
-    assert len(calls) == 2 and "Post body" in content
+def test_unreachable_sharp_search_becomes_link_only_note():
+    def down(request):
+        raise httpx.ConnectError("connection refused")
+
+    client = ks.SharpSearch("http://sharp-search:8080/mcp", httpx.MockTransport(down))
+    _, content, labels = ks.render_note(reddit_bookmark(), client)
+    assert "<hr>" not in content and POST_URL in content and ("fetchedVia", "link-only") in labels
+
+
+def test_reddit_without_sharp_search_is_a_link_only_note():
+    _, content, labels = ks.render_note(reddit_bookmark("https://www.reddit.com/r/x/s/clJwh8lJvL"), None)
+    assert "cookie preferences" not in content and "/r/x/s/clJwh8lJvL" in content
+    assert [v for n, v in labels if n == "fetchedVia"] == ["link-only"]
+
+
+def test_markdown_becomes_trilium_html():
+    out = ks.markdown_html(
+        "**bold** [sub](/r/hermesagent/) [ext](https://example.com/a)\n\n- one\n- two\n\n"
+        "| a | b |\n|---|---|\n| 1 | 2 |\n\n```\ncode\n```\n",
+        "https://www.reddit.com/r/hermesagent/s/Q3gyCdSvZW",
+    )
+    assert "<strong>bold</strong>" in out
+    assert '<a href="https://www.reddit.com/r/hermesagent/">sub</a>' in out
+    assert '<a href="https://example.com/a">ext</a>' in out
+    assert "<ul>\n<li>one</li>\n<li>two</li>\n</ul>" in out
+    assert '<figure class="table"><table>' in out and "</table></figure>" in out
+    assert '<pre><code class="language-text-plain">code\n</code></pre>' in out
+
+
+def test_markdown_from_the_page_cannot_inject_html():
+    out = ks.markdown_html(
+        '<script>alert(1)</script>\n\n<img src=x onerror="alert(1)">\n\n[click](javascript:alert(1))',
+        POST_URL,
+    )
+    assert "<script" not in out and "<img" not in out and "&lt;script&gt;" in out
+    assert "<a" not in out and "javascript:" in out  # left as text, not a link
+
+
+def test_reddit_page_is_cleaned_to_post_and_comments():
+    page = (Path(__file__).parent / "fixtures" / "reddit-hermes.md").read_text()
+    _, content, _ = ks.render_note(reddit_bookmark(), FakeSharpSearch({0: page}).client())
+    assert "<li></li>" not in content
+    assert "<td>17.7 s</td>" in content and '<figure class="table"><table>' in content
+    assert "<h2>TL;DR</h2>\n<ul>\n<li>Hardware: RTX 4070 SUPER" in content
+    assert "<p>r/hermesagent · u/__smb · 6d ago</p>" in content
+    assert "<h2>Comments</h2>" in content
+    assert "Hermes summary of the discussion so far" in content and "I hope to find a post like this" in content
+    assert '<strong><a href="https://www.reddit.com/user/jiggygent/">jiggygent</a></strong> · ' in content
+    for noise in ("Skip to main content", "Showcase", ">Ad<", "Grand Theft Auto", "sparkasse", "Order Now",
+                  "Join the most real place", "Continue with", "By continuing", "Open comment sort options",
+                  "Controversial", "Reddit, Inc.", "Privacy Policy", "more repl", "Edited", "Top 1%", "Comments Section"):
+        assert noise not in content, noise
+
+
+def test_fix_markdown_leaves_code_blocks_alone():
+    md = "```\n-\n\nkeep\n| a | b\n```"
+    assert ks.fix_markdown(md) == md

@@ -37,8 +37,8 @@ karakeep-trilium-sync:
 - **The text, not just the link.** Articles arrive as Karakeep extracted them, with author, publisher and publish date. PDFs and images bring their extracted text, and text bookmarks their text.
 - **Goes where you want it.** Pick the parent note by ID or by a label search, sort notes into dated folders like `2026/10`, and add your own labels to every note.
 - **Never imports twice.** Each note carries a `#karakeepId` label, so a bookmark is imported once even if a run fails halfway.
-- **Reddit works.** Reddit shows crawlers a login page instead of the post, so the sync gets Reddit posts from Reddit's own feeds. See [Reddit](reddit.md).
-- **Talks to the APIs only.** It polls Karakeep's REST API and writes through Trilium's ETAPI, so the three can run on different hosts. It needs no MCP, no OAuth and no public endpoint.
+- **Reddit works.** Reddit shows crawlers a login page instead of the post, so the sync fetches Reddit posts through sharp-search. See [Reddit](reddit.md).
+- **Talks to the APIs only.** It polls Karakeep's REST API and writes through Trilium's ETAPI, so the three can run on different hosts. It needs no OAuth and no public endpoint; only Reddit posts go through sharp-search's MCP server.
 
 ```mermaid
 ---
@@ -49,7 +49,7 @@ config:
 flowchart LR
   you["<img src='icons/you.svg' width='40' height='40'><br>You<br>browser, phone"]
   karakeep["<img src='icons/karakeep.svg' width='40' height='40'><br>Karakeep"]
-  reddit["<img src='icons/reddit.svg' width='40' height='40'><br>Reddit feeds"]
+  reddit["<img src='icons/reddit.svg' width='40' height='40'><br>Reddit, via sharp-search"]
   sync["<img src='logo.svg' width='48' height='48'><br>karakeep-trilium-sync"]
   trilium["<img src='icons/trilium.svg' width='40' height='40'><br>Trilium"]
   you -- "save + tag" --> karakeep
