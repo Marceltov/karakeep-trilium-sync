@@ -7,7 +7,7 @@ Each bookmark becomes one text note, titled with the bookmark's title (or the pa
 | Link, crawled | Source link, author, publisher and publish date, then the article as Karakeep extracted it | `#karakeepId`, `#sourceUrl`, `#fetchedOn` (crawl date), `#fetchedVia=karakeep` |
 | Link, crawl failed | Just the source link | `#karakeepId`, `#sourceUrl` |
 | Link, still crawling | Nothing yet; retried on the next run | |
-| Reddit post | The post from Reddit's feeds, see [Reddit](reddit.md) | `#karakeepId`, `#sourceUrl`, `#fetchedOn`, `#fetchedVia=reddit-feed` or `reddit-post-feed` |
+| Reddit post | The post and its comments, fetched through sharp-search; just the link without it, see [Reddit](reddit.md) | `#karakeepId`, `#sourceUrl`, `#fetchedOn`, `#fetchedVia=sharp-search` |
 | Text | The text, as paragraphs | `#karakeepId`, `#sourceUrl` if set |
 | PDF or image | The text Karakeep extracted; the file stays in Karakeep | `#karakeepId`, `#sourceUrl` if set, `#fetchedOn`, `#fetchedVia=karakeep` |
 

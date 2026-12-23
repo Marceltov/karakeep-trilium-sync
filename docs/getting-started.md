@@ -6,7 +6,7 @@ This guide takes you from nothing to bookmarks arriving in Trilium. It assumes K
 
 In Karakeep, open *Settings → API Keys*, create a key named e.g. `trilium-sync`, and copy it. Karakeep shows it only once.
 
-The key acts as your Karakeep user: the sync reads that user's bookmarks, tags and RSS subscriptions and adds the done tag.
+The key acts as your Karakeep user: the sync reads that user's bookmarks and tags and adds the done tag.
 
 ## 2. Create a Trilium ETAPI token
 

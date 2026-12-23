@@ -1,28 +1,26 @@
 # Reddit
 
-Reddit shows crawlers, Karakeep's included, a cookie and login page instead of the post, so Karakeep's capture of a Reddit post is useless. With `REDDIT_FEEDS` on (the default), the sync ignores that capture and takes the post from Reddit itself:
+Reddit shows crawlers, Karakeep's included, a cookie and login page instead of the post, so Karakeep's capture of a Reddit post is useless. Reddit shut down its RSS feeds in November 2026 and doesn't give new apps API access, so the sync fetches Reddit posts through [sharp-search](https://github.com/Belluxx/sharp-search), which reads pages behind such walls.
 
-1. **From your private Reddit feeds** that Karakeep subscribes to, such as your saved posts. Their key lets them through, and each entry carries the post's text. They hold your most recent saves (about 25), without comments. Labelled `#fetchedVia=reddit-feed`.
-2. **Otherwise from the post's own public feed**, which adds the comments but allows only about one anonymous request a minute. Labelled `#fetchedVia=reddit-post-feed`. Share links from the app (`/r/…/s/…`) are resolved to the post first.
+With `SHARP_SEARCH_URL` set, the sync ignores Karakeep's capture of a Reddit post and asks sharp-search's `fetch` tool for the page instead. The note then holds the post and its comments as text, labelled `#fetchedVia=sharp-search`. Share links from the app (`/r/…/s/…`) work too: sharp-search resolves them itself.
 
-If Reddit refuses both, the bookmark waits for the next run. Link posts carry only the link, so open or fetch the linked article yourself.
+Without `SHARP_SEARCH_URL`, or if sharp-search can't fetch the post, the bookmark becomes a note holding just the link, like a link whose crawl failed. It isn't retried. Link posts carry only the link, so open or fetch the linked article yourself.
 
-!!! note "Why curl"
+## Running sharp-search
 
-    Reddit answers Python's HTTP client with *403 Blocked*, even with identical headers, because of its TLS fingerprint, but serves curl. The image ships curl and uses it for Reddit only.
+Run sharp-search's image next to the sync, in the same compose project, with its HTTP transport:
 
-## Import everything you save on Reddit
+```yaml
+services:
+  sharp-search:
+    image: ghcr.io/belluxx/sharp-search-mcp:latest
+    command: ["--http"]
+    restart: unless-stopped
 
-Your saved-posts feed works best, and Karakeep can also import from it:
+  karakeep-trilium-sync:
+    # ...
+    environment:
+      SHARP_SEARCH_URL: http://sharp-search:8080/mcp
+```
 
-1. On [reddit.com/prefs/feeds](https://www.reddit.com/prefs/feeds/), copy the RSS link of your *saved links*. It looks like `https://www.reddit.com/saved.rss?feed=…&user=…`. Treat it like a password.
-2. In Karakeep, open *Settings → RSS Subscriptions* and add that URL. Karakeep now creates a bookmark for each post you save on Reddit.
-3. In Karakeep's rule engine, under *Settings*, add a rule: when a bookmark is added and it was imported from that feed, add the tag `trilium` (your `KARAKEEP_TAG`).
-
-Every post you save on Reddit then ends up in Trilium, with its text. Posts you share to Karakeep from the Reddit app work too, but come from the post's public feed with its rate limit.
-
-The sync finds these feeds by listing your Karakeep RSS subscriptions; any enabled subscription on `reddit.com` counts. It fetches them once per run, and only when a Reddit bookmark is waiting.
-
-## Turning it off
-
-Set `REDDIT_FEEDS: "false"` to treat Reddit like any other site and keep Karakeep's capture. The sync then makes no requests to Reddit.
+sharp-search serves MCP over Streamable HTTP at `/mcp` on port 8080. It refuses requests from browsers on other sites, so keep it off public networks; the sync talks to it directly and sends no `Origin`.
