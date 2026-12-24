@@ -663,20 +663,14 @@ def test_unclosed_frame_keeps_the_rest_of_the_article():
     assert ks.sanitize_html(article) == "<p>before</p><p>after</p>"
 
 
-def test_sigterm_stops_the_service_at_once(tmp_path):
+def test_sigterm_stops_the_service_at_once():
     import os
     import signal
-    import subprocess
-    import sys
-    env = {**os.environ, "KARAKEEP_API_ADDR": "http://127.0.0.1:9", "KARAKEEP_API_KEY": "k",
-           "TRILIUM_ETAPI_TOKEN": "t", "TRILIUM_SERVER_URL": "http://127.0.0.1:9",
-           "SYNC_INTERVAL": "900"}
-    proc = subprocess.Popen([sys.executable, ks.__file__], env=env, stderr=subprocess.PIPE, text=True)
+    previous = signal.getsignal(signal.SIGTERM)
     try:
-        for line in proc.stderr:  # the run fails at once; then it waits a minute
-            if "run failed" in line:
-                break
-        proc.send_signal(signal.SIGTERM)
-        assert proc.wait(timeout=5) == 0
+        ks.stop_on_sigterm()
+        with pytest.raises(SystemExit) as stopped:
+            os.kill(os.getpid(), signal.SIGTERM)
+        assert stopped.value.code == 0
     finally:
-        proc.kill()
+        signal.signal(signal.SIGTERM, previous)

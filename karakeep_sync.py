@@ -612,9 +612,13 @@ def register_webhook(kk: httpx.Client, cfg: Config) -> str:
     return outcome
 
 
-def main() -> None:
-    # as PID 1 in a container SIGTERM is ignored without a handler, so Docker waits, then kills
+def stop_on_sigterm() -> None:
+    """Exit at once on SIGTERM: as PID 1 it is ignored without a handler, so Docker waits, then kills."""
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+
+def main() -> None:
+    stop_on_sigterm()
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(message)s",
