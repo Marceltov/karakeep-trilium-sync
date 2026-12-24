@@ -414,13 +414,40 @@ def test_reddit_post_without_wrapper_from_older_sharp_search():
     assert ("fetchedVia", "sharp-search") in labels
 
 
-def test_unreachable_sharp_search_becomes_link_only_note():
+def test_unreachable_sharp_search_is_retried_next_run():
     def down(request):
         raise httpx.ConnectError("connection refused")
 
     client = ks.SharpSearch("http://sharp-search:8080/mcp", httpx.MockTransport(down))
-    _, content, labels = ks.render_note(reddit_bookmark(), client)
-    assert "<hr>" not in content and POST_URL in content and ("fetchedVia", "link-only") in labels
+    assert ks.render_note(reddit_bookmark(), client) is None
+
+
+def test_restarted_sharp_search_gets_a_new_session(monkeypatch):
+    monkeypatch.setattr(ks, "PAUSE", 0)
+    sessions, calls = iter(["s1", "s2"]), []
+
+    def server(request):
+        message = json.loads(request.content)
+        calls.append((message["method"], request.headers.get("mcp-session-id")))
+        if message["method"] == "initialize":
+            return httpx.Response(200, headers={"Mcp-Session-Id": next(sessions)},
+                                  json={"jsonrpc": "2.0", "id": message["id"], "result": {}})
+        if message["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if request.headers["mcp-session-id"] == "s1" and len(calls) > 3:
+            return httpx.Response(404)  # the restarted server no longer knows s1
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": {
+            "content": [{"type": "text", "text": wrapped(f"# A post\n{POST_URL}\n\nPost body")}]}})
+
+    client = ks.SharpSearch("http://sharp-search:8080/mcp", httpx.MockTransport(server))
+    client.fetch(POST_URL)
+    assert client.fetch(POST_URL) == "Post body"
+    assert calls[-3:] == [("initialize", None), ("notifications/initialized", "s2"), ("tools/call", "s2")]
+
+
+def test_table_that_has_its_separator_keeps_one():
+    md = "| a | b |\n| --- | --- |\n| 1 | 2 |"
+    assert ks.fix_markdown(md) == md
 
 
 def test_reddit_without_sharp_search_is_a_link_only_note():

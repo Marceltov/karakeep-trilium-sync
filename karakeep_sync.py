@@ -234,15 +234,26 @@ class SharpSearch:
             raise SharpSearchError(body["error"].get("message", "MCP error"))
         return body["result"]
 
+    def _start(self) -> None:
+        self.session = None
+        self._post("initialize", {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "karakeep-trilium-sync", "version": "1.0"},
+        })
+        self._post("notifications/initialized", {}, notify=True)
+        self.ready = True
+
     def _chunk(self, url: str, offset: int) -> str:
         if not self.ready:
-            self._post("initialize", {
-                "protocolVersion": "2025-11-25", "capabilities": {},
-                "clientInfo": {"name": "karakeep-trilium-sync", "version": "1.0"},
-            })
-            self._post("notifications/initialized", {}, notify=True)
-            self.ready = True
-        result = self._post("tools/call", {"name": "fetch", "arguments": {"url": url, "offset": offset}})
+            self._start()
+        call = {"name": "fetch", "arguments": {"url": url, "offset": offset}}
+        try:
+            result = self._post("tools/call", call)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            self._start()  # sharp-search restarted (Watchtower) and forgot the session
+            result = self._post("tools/call", call)
         text = "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
         if result.get("isError"):
             raise SharpSearchError(text or "fetch failed")
@@ -273,6 +284,9 @@ class SharpSearch:
         return fix_markdown(markdown)
 
 
+TABLE_SEPARATOR = re.compile(r"\|(?:\s*:?-+:?\s*\|)+")
+
+
 def fix_markdown(markdown: str) -> str:
     """Repairs lists and tables in sharp-search's Markdown.
 
@@ -301,7 +315,9 @@ def fix_markdown(markdown: str) -> str:
                 row = lines[i].rstrip()
                 rows.append(row if row.endswith("|") else row + " |")
                 i += 1
-            out += [rows[0], "|" + " --- |" * (rows[0].count("|") - 1), *rows[1:]]
+            if not (len(rows) > 1 and TABLE_SEPARATOR.fullmatch(rows[1])):  # already there once issue 9 is fixed
+                rows.insert(1, "|" + " --- |" * (rows[0].count("|") - 1))
+            out += rows
             continue
         out.append(line)
         i += 1
@@ -497,6 +513,9 @@ def render_note(
                 if title in ("Reddit", url) and page.startswith("# "):
                     title = page[2:].split("\n", 1)[0].strip()  # Karakeep only saw the login wall
                 article = markdown_html(page, url)
+            except httpx.TransportError as exc:
+                log.warning("sharp-search unreachable for %s, retrying next run: %s", url, exc)
+                return None
             except (httpx.HTTPError, SharpSearchError, ValueError, KeyError) as exc:
                 log.warning("Reddit post %s unavailable via sharp-search: %s", url, exc)
                 return title, "".join(header), labels + [("fetchedVia", "link-only")]
