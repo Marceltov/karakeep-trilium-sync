@@ -695,6 +695,7 @@ def service(monkeypatch):
     monkeypatch.setattr(ks, "stop_on_sigterm", lambda: None)
 
     def env(**extra):
+        """Set the wiki configuration plus extra settings in the environment."""
         for k, v in {**WIKI_ENV, **extra}.items():
             monkeypatch.setenv(k, v)
 
@@ -730,7 +731,7 @@ def test_main_with_webhooks_registers_and_handles_calls(service, monkeypatch, ca
 
     class Server:
         def serve_forever(self):
-            pass
+            """Serve nothing: the test feeds calls through Jobs.next."""
 
     class Stop(Exception):
         pass

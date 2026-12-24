@@ -618,6 +618,7 @@ def stop_on_sigterm() -> None:
 
 
 def main() -> None:
+    """Run the sync until stopped: periodic runs, and with WEBHOOK_URL Karakeep's calls in between."""
     stop_on_sigterm()
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
