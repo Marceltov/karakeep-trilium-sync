@@ -650,21 +650,57 @@ def test_no_videos_with_max_video_mb_zero(dns):
     assert not web.requests and not tr.attachments
 
 
+class FakeYtDlp:
+    """yt_dlp.YoutubeDL: "downloads" size bytes in 1 MB steps, reporting progress like a stream."""
+
+    size = 6
+
+    def __init__(self, options):
+        self.options = options
+
+    @classmethod
+    def install(cls, monkeypatch):
+        calls = []
+        monkeypatch.setattr(ks.yt_dlp, "YoutubeDL", lambda options: cls(options).record(calls))
+        return calls
+
+    def record(self, calls):
+        self.calls = calls
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def download(self, urls):
+        self.calls.append((urls[0], self.options))
+        try:
+            for done in range(1, self.size + 1):
+                for hook in self.options["progress_hooks"]:
+                    hook({"status": "downloading", "downloaded_bytes": done * 2**20})
+        except Exception as exc:  # what yt-dlp does with an error in a hook
+            raise ks.yt_dlp.utils.DownloadError(f"ERROR: {exc}") from exc
+        with open(self.options["outtmpl"].replace("%(ext)s", "mp4"), "wb") as f:
+            f.write(b"merged")
+
+
+def test_stream_over_the_limit_stops_and_stays_a_link(dns, monkeypatch):
+    calls = FakeYtDlp.install(monkeypatch)
+    monkeypatch.setattr(FakeYtDlp, "size", 30)
+    page = '<a href="https://cdn.example/live.m3u8">stream</a>'
+    kk, tr = FakeKarakeep([link_bookmark("b1", htmlContent=page)]), FakeTrilium()
+    run(kk, tr, FakeWeb({}).handler, max_video_mb=5)
+    assert len(calls) == 1 and not tr.attachments and tr.titled("Article b1")["content"].endswith(page)
+
+
 def test_reddit_images_and_video_from_sharp_search(dns, monkeypatch):
     """sharp-search's contract: images as ![alt](url), a video as [Video](url) after its poster."""
     md = (f"# A post\n{POST_URL}\n\n# A post\n\nLook:\n\n![a cat](https://preview.redd.it/cat.jpg?width=640&s=abc)\n\n"
           "![Video poster](https://external-preview.redd.it/poster.png)\n[Video](https://v.redd.it/abc123/HLSPlaylist.m3u8?a=1)\n\n"
           "[Clip](https://v.redd.it/def456)")
-    calls = []
-
-    def yt_dlp(cmd, **kwargs):
-        calls.append(cmd)
-        out = cmd[cmd.index("-o") + 1]
-        with open(out.replace("%(ext)s", "mp4"), "wb") as f:
-            f.write(b"merged")
-        return ks.subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr(ks.subprocess, "run", yt_dlp)
+    calls = FakeYtDlp.install(monkeypatch)
     web = FakeWeb({
         "https://preview.redd.it/cat.jpg?width=640&s=abc": ("image/jpeg", b"cat"),
         "https://external-preview.redd.it/poster.png": ("image/png", PNG),
@@ -683,9 +719,9 @@ def test_reddit_images_and_video_from_sharp_search(dns, monkeypatch):
     videos = [(a["title"], a["role"], a["mime"], a["content"]) for a in tr.attachments.values() if a["role"] == "file"]
     assert videos == [("abc123.mp4", "file", "video/mp4", b"merged"), ("def456.mp4", "file", "video/mp4", b"merged")]
     # The playlist sharp-search gives is used as is; a bare v.redd.it link gets Reddit's DASH playlist.
-    assert [cmd[-1] for cmd in calls] == ["https://v.redd.it/abc123/HLSPlaylist.m3u8?a=1",
-                                          "https://v.redd.it/def456/DASHPlaylist.mpd"]
-    assert calls[0][calls[0].index("--max-filesize") + 1] == str(50 * 2**20)
+    assert [url for url, _ in calls] == ["https://v.redd.it/abc123/HLSPlaylist.m3u8?a=1",
+                                         "https://v.redd.it/def456/DASHPlaylist.mpd"]
+    assert calls[0][1]["allowed_extractors"] == ["generic"]
     assert "v.redd.it" in dns
 
 

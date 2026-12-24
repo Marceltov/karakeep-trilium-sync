@@ -33,7 +33,6 @@ import os
 import re
 import shlex
 import socket
-import subprocess
 import sys
 import tempfile
 import time
@@ -42,6 +41,7 @@ from datetime import date, datetime
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import httpx
+import yt_dlp
 from markdown_it import MarkdownIt
 
 log = logging.getLogger("karakeep_sync")
@@ -615,8 +615,9 @@ class MediaError(Exception):
 
 
 MAX_IMAGE_BYTES = 10 * 2**20
+# Sites such as Wikimedia refuse clients that don't say who they are.
+USER_AGENT = "karakeep-trilium-sync/1.0 (+https://github.com/Marceltov/karakeep-trilium-sync)"
 MAX_REDIRECTS = 5
-YT_DLP_TIMEOUT = 600  # seconds for one video
 VIDEO_FILE = re.compile(r"\.(?:mp4|webm|mov)$", re.I)
 VIDEO_STREAM = re.compile(r"\.(?:m3u8|mpd)$", re.I)
 VIDEO_TAG = re.compile(r"<video\b([^>]*)>(.*?)</video>", re.I | re.S)
@@ -710,7 +711,7 @@ class Media:
         self.tr, self.kk = tr, kk
         self.video_limit = max_video_mb * 2**20
         self.http = httpx.Client(timeout=30, transport=transport,
-                                 headers={"User-Agent": "karakeep-trilium-sync"})
+                                 headers={"User-Agent": USER_AGENT})
 
     def _attach(self, note_id: str, role: str, mime: str, title: str, data: bytes) -> str:
         att = self.tr.post("/attachments", json={
@@ -723,19 +724,29 @@ class Media:
     def _yt_dlp(self, url: str) -> tuple[bytes, str]:
         """A stream (HLS, DASH) as one file, with yt-dlp and ffmpeg.
 
+        yt-dlp's max_filesize doesn't stop a stream's fragments, so a progress hook enforces the cap.
         shortcut: yt-dlp fetches the manifest's segment URLs itself, unchecked; only the
         URL it is given passed check_url.
         """
+        def cap(progress: dict) -> None:
+            if (progress.get("downloaded_bytes") or 0) > self.video_limit:
+                raise MediaError(f"is over {self.video_limit // 2**20} MB")
+
         with tempfile.TemporaryDirectory() as tmp:
-            done = subprocess.run([
-                sys.executable, "-m", "yt_dlp", "--ignore-config", "--use-extractors", "generic",
-                "--no-playlist", "--no-cache-dir", "--quiet", "--no-warnings",
-                "--max-filesize", str(self.video_limit), "-S", "res:720", "--merge-output-format", "mp4",
-                "-o", os.path.join(tmp, "video.%(ext)s"), "--", url,
-            ], capture_output=True, text=True, timeout=YT_DLP_TIMEOUT)
+            options = {
+                "quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
+                "cachedir": False, "allowed_extractors": ["generic"], "socket_timeout": 30,
+                "max_filesize": self.video_limit, "format_sort": ["res:720"], "merge_output_format": "mp4",
+                "outtmpl": os.path.join(tmp, "video.%(ext)s"), "progress_hooks": [cap],
+            }
+            try:
+                with yt_dlp.YoutubeDL(options) as ydl:
+                    ydl.download([url])
+            except yt_dlp.utils.YoutubeDLError as exc:
+                raise MediaError(str(exc).removeprefix("ERROR: ")[-300:]) from exc
             files = [f for f in os.listdir(tmp) if not f.endswith(".part")]
-            if done.returncode or len(files) != 1:
-                raise MediaError(done.stderr.strip()[-300:] or "over the size limit or no video")
+            if len(files) != 1:
+                raise MediaError("over the size limit or no video")
             path = os.path.join(tmp, files[0])
             if os.path.getsize(path) > self.video_limit:  # video and audio are each capped, not their sum
                 raise MediaError(f"is over {self.video_limit // 2**20} MB")
@@ -772,7 +783,7 @@ class Media:
                     data, mime = fetch(url)
                     title = name or _title(url, mime, fallback)
                     saved[url] = self._attach(note_id, role, mime, title, data), title
-                except (httpx.HTTPError, MediaError, OSError, subprocess.SubprocessError) as exc:
+                except (httpx.HTTPError, MediaError, OSError) as exc:
                     log.warning("note %s: %s %s stays a link: %s", note_id, fallback, url, exc)
             return saved[url]
 

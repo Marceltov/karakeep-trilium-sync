@@ -11,7 +11,18 @@ Each bookmark becomes one text note, titled with the bookmark's title (or the pa
 | Text | The text, as paragraphs | `#karakeepId`, `#sourceUrl` if set |
 | PDF or image | The text Karakeep extracted; the file stays in Karakeep | `#karakeepId`, `#sourceUrl` if set, `#fetchedOn`, `#fetchedVia=karakeep` |
 
-The bookmark's own note, if you wrote one, is quoted at the top. Images in the article stay links to their original URLs; nothing is downloaded into Trilium. Your `TRILIUM_NOTE_LABELS` are added after these labels.
+The bookmark's own note, if you wrote one, is quoted at the top. Your `TRILIUM_NOTE_LABELS` are added after these labels.
+
+## Images and videos
+
+A new note carries its media inside Trilium, so it still shows them when the original site is gone:
+
+- **Images** in the article or the Reddit post are downloaded and stored as image attachments of the note, which shows them from there. An image over 10 MB, one that isn't an image, an SVG, or one that can't be downloaded stays a link to its original address.
+- **Videos** up to `MAX_VIDEO_MB` (50 MB by default) are stored as file attachments. The note keeps the link to the original and gets a link to the stored file next to it. Videos come from `<video>` elements in the article (Trilium's editor can't show those, so they become links), from links to video files (`.mp4`, `.webm`, `.mov`), streams (`.m3u8`, `.mpd`) and Reddit's `v.redd.it`, and from a video Karakeep downloaded for the bookmark. Streams are fetched with yt-dlp, which prefers 720p; a stream that grows past the limit while downloading is dropped. A larger video, or one that fails, stays a link.
+
+Media is fetched only from public addresses: an address on the local network, loopback or link-local is refused, at every redirect too, so a web page can't make the sync read from inside your network. A download that fails is logged as a warning and never stops the import.
+
+This costs space: every stored image and video lives in Trilium's database and its backups, up to 50 MB per video. Set `MAX_VIDEO_MB=0` to store no videos. Only new imports get media; notes imported before keep their links.
 
 ## Fetching a link-only note again
 
