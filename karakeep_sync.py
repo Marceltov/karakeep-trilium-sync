@@ -214,8 +214,9 @@ def _paragraphs(text: str) -> str:
     )
 
 
-_DROP_WITH_CONTENT = {"script", "style", "iframe", "object", "noscript", "template"}
-_DROP_TAG = {"embed", "link", "meta", "base"}
+_DROP_WITH_CONTENT = {"script", "style"}  # the parser always finds their end, even if unclosed
+# Only the tag: what's inside is fallback content, and an unclosed one mustn't eat the article.
+_DROP_TAG = {"iframe", "object", "noscript", "template", "embed", "link", "meta", "base", "frame"}
 
 
 class _Sanitizer(HTMLParser):
@@ -254,7 +255,13 @@ class _Sanitizer(HTMLParser):
             self.out.append(f"</{tag}>")
 
     def handle_data(self, data):
-        if not self.skipping:
+        if self.skipping:
+            return
+        if getattr(self, "cdata_elem", None) not in (None, "script", "style"):
+            # Python 3.14+ reads iframe/noscript/... content as raw text: it is HTML,
+            # and with an unclosed tag it is the rest of the article.
+            self.out.append(sanitize_html(data))
+        else:
             self.out.append(html.escape(data, quote=False))
 
 

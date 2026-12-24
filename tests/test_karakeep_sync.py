@@ -653,8 +653,13 @@ def test_article_html_is_sanitized():
     body = content.partition("<hr>")[2]
     assert body == (
         '<p>Kept <b>bold</b> &amp; <a>x</a><a href="https://ok.example/?a=1&amp;b=2">ok</a></p>'
-        '<img src="a.png"><br />'
+        '<p>in frame</p><img src="a.png"><br />'
     )
+
+
+def test_unclosed_frame_keeps_the_rest_of_the_article():
+    article = '<p>before</p><iframe src="x"><p>after</p>'
+    assert ks.sanitize_html(article) == "<p>before</p><p>after</p>"
 
 
 def test_sigterm_stops_the_service_at_once(tmp_path):
