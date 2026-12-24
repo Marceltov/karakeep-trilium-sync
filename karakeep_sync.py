@@ -26,15 +26,20 @@ Config.from_env and the README.
 """
 
 import html
+import ipaddress
 import logging
+import mimetypes
 import os
 import re
 import shlex
+import socket
+import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
-from urllib.parse import urljoin
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import httpx
 from markdown_it import MarkdownIt
@@ -84,6 +89,7 @@ class Config:
     folder_labels: str = ""               # labels for new folders; {name} = folder title
     note_labels: str = ""                 # extra labels on every imported note
     sharp_search_url: str = ""            # sharp-search's MCP endpoint, for Reddit posts
+    max_video_mb: int = 50                # larger videos stay links; 0 = store none
     interval: int = 900                   # seconds between runs; 0 = run once
 
     @classmethod
@@ -103,6 +109,7 @@ class Config:
             folder_labels=env("TRILIUM_FOLDER_LABELS", ""),
             note_labels=env("TRILIUM_NOTE_LABELS", ""),
             sharp_search_url=env("SHARP_SEARCH_URL", "").strip(),
+            max_video_mb=int(env("MAX_VIDEO_MB", cls.max_video_mb)),
             interval=int(env("SYNC_INTERVAL", cls.interval)),
         )
         cfg.validate()
@@ -582,10 +589,227 @@ def already_imported(tr: httpx.Client, parent_id: str, bookmark_id: str) -> bool
     return bool(search(tr, f'#karakeepId="{bookmark_id}"', ancestorNoteId=parent_id))
 
 
+# ---- Media: a new note's images and videos, copied into Trilium ----
+
+class MediaError(Exception):
+    pass
+
+
+MAX_IMAGE_BYTES = 10 * 2**20
+MAX_REDIRECTS = 5
+YT_DLP_TIMEOUT = 600  # seconds for one video
+VIDEO_FILE = re.compile(r"\.(?:mp4|webm|mov)$", re.I)
+VIDEO_STREAM = re.compile(r"\.(?:m3u8|mpd)$", re.I)
+VIDEO_TAG = re.compile(r"<video\b([^>]*)>(.*?)</video>", re.I | re.S)
+SOURCE_TAG = re.compile(r"<source\b[^>]*>", re.I)
+LINK_TAG = re.compile(r"<a\b([^>]*)>.*?</a>", re.I | re.S)
+IMG_TAG = re.compile(r"<img\b[^>]*>", re.I)
+
+
+def _attr_re(name: str) -> re.Pattern:
+    return re.compile(rf"""(\s{name}\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""", re.I)
+
+
+SRC, HREF, POSTER, SRCSET = _attr_re("src"), _attr_re("href"), _attr_re("poster"), _attr_re("(?:srcset|sizes)")
+
+
+def _attr(pattern: re.Pattern, tag: str) -> str | None:
+    found = pattern.search(tag)
+    return html.unescape(next(g for g in found.groups()[1:] if g is not None)) if found else None
+
+
+def resolve(host: str) -> set[str]:
+    return {info[4][0] for info in socket.getaddrinfo(host, None)}
+
+
+def check_url(url: str) -> None:
+    """Refuses anything but http(s) to a host whose every address is public.
+
+    The URLs come from web pages and are fetched from inside the homelab.
+    shortcut: the host is resolved again for the request, so DNS rebinding between the two
+    lookups gets through; pin the checked address if that matters.
+    """
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise MediaError("not an http(s) URL")
+    try:
+        addresses = [ipaddress.ip_address(a) for a in resolve(parts.hostname)]
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise MediaError(f"cannot resolve {parts.hostname}: {exc}") from exc
+    mapped = [getattr(a, "ipv4_mapped", None) or a for a in addresses]
+    if not mapped or not all(a.is_global for a in mapped):
+        raise MediaError(f"{parts.hostname} is not a public host")
+
+
+def download(http: httpx.Client, url: str, limit: int, kind: str) -> tuple[bytes, str]:
+    """(body, media type) of url, which must be of kind (e.g. "image/") and at most limit bytes.
+
+    Redirects are followed by hand, so every hop passes check_url.
+    """
+    for _ in range(MAX_REDIRECTS + 1):
+        check_url(url)
+        with http.stream("GET", url) as resp:
+            if resp.is_redirect:
+                url = urljoin(url, resp.headers["location"])
+                continue
+            return _read(resp, limit, kind)
+    raise MediaError("redirects too often")
+
+
+def _read(resp: httpx.Response, limit: int, kind: str) -> tuple[bytes, str]:
+    resp.raise_for_status()
+    mime = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+    if not mime.startswith(kind):
+        raise MediaError(f"is {mime or 'untyped'}, not {kind}*")
+    data = bytearray()
+    for chunk in resp.iter_bytes():
+        data += chunk
+        if len(data) > limit:  # Content-Length can lie
+            raise MediaError(f"is over {limit // 2**20} MB")
+    return bytes(data), mime
+
+
+def _title(url: str, mime: str, fallback: str) -> str:
+    name = unquote(urlsplit(url).path.rsplit("/", 1)[-1])[-100:] or fallback
+    ext = mimetypes.guess_extension(mime) or ""
+    return name if "." in name or not ext else name + ext
+
+
+class Media:
+    """Copies a new note's images and videos into attachments of the note.
+
+    Images become image attachments the note shows; videos up to MAX_VIDEO_MB
+    become file attachments, linked next to where the page had them. Whatever
+    can't be stored stays a link to the original site.
+    """
+
+    def __init__(self, tr: httpx.Client, kk: httpx.Client | None, max_video_mb: int,
+                 transport: httpx.BaseTransport | None = None):
+        self.tr, self.kk = tr, kk
+        self.video_limit = max_video_mb * 2**20
+        self.http = httpx.Client(timeout=30, transport=transport,
+                                 headers={"User-Agent": "karakeep-trilium-sync"})
+
+    def _attach(self, note_id: str, role: str, mime: str, title: str, data: bytes) -> str:
+        att = self.tr.post("/attachments", json={
+            "ownerId": note_id, "role": role, "mime": mime, "title": title, "content": "",
+        }).raise_for_status().json()
+        self.tr.put(f"/attachments/{att['attachmentId']}/content", content=data,
+                    headers={"Content-Type": "application/octet-stream"}).raise_for_status()
+        return att["attachmentId"]
+
+    def _yt_dlp(self, url: str) -> tuple[bytes, str]:
+        """A stream (HLS, DASH) as one file, with yt-dlp and ffmpeg.
+
+        shortcut: yt-dlp fetches the manifest's segment URLs itself, unchecked; only the
+        URL it is given passed check_url.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            done = subprocess.run([
+                sys.executable, "-m", "yt_dlp", "--ignore-config", "--use-extractors", "generic",
+                "--no-playlist", "--no-cache-dir", "--quiet", "--no-warnings",
+                "--max-filesize", str(self.video_limit), "-S", "res:720", "--merge-output-format", "mp4",
+                "-o", os.path.join(tmp, "video.%(ext)s"), "--", url,
+            ], capture_output=True, text=True, timeout=YT_DLP_TIMEOUT)
+            files = [f for f in os.listdir(tmp) if not f.endswith(".part")]
+            if done.returncode or len(files) != 1:
+                raise MediaError(done.stderr.strip()[-300:] or "over the size limit or no video")
+            path = os.path.join(tmp, files[0])
+            if os.path.getsize(path) > self.video_limit:  # video and audio are each capped, not their sum
+                raise MediaError(f"is over {self.video_limit // 2**20} MB")
+            with open(path, "rb") as f:
+                return f.read(), mimetypes.guess_type(path)[0] or "video/mp4"
+
+    def _karakeep(self, asset: dict) -> tuple[bytes, str]:
+        """A video Karakeep downloaded for the bookmark. Karakeep is trusted, so its redirects are too."""
+        if (asset.get("size") or 0) > self.video_limit:
+            raise MediaError(f"is over {self.video_limit // 2**20} MB")
+        with self.kk.stream("GET", f"/assets/{asset['id']}", follow_redirects=True) as resp:
+            return _read(resp, self.video_limit, "video/")
+
+    def _video(self, url: str) -> tuple[bytes, str]:
+        parts = urlsplit(url)
+        if parts.hostname == "v.redd.it":
+            # shortcut: Reddit's playlist path as of 2026-12, the one yt-dlp falls back to too.
+            url = f"https://v.redd.it/{parts.path.strip('/').split('/')[0]}/DASHPlaylist.mpd"
+        check_url(url)
+        if VIDEO_STREAM.search(urlsplit(url).path):
+            return self._yt_dlp(url)
+        return download(self.http, url, self.video_limit, "video/")
+
+    def store(self, note_id: str, content: str, bookmark: dict) -> str:
+        """content with its media stored as attachments of note_id."""
+        base = (bookmark.get("content") or {}).get("url") or ""
+        saved: dict[str, tuple[str, str] | None] = {}  # url -> (attachmentId, title), None if it failed
+
+        def save(url: str, fetch, role: str, fallback: str, name: str = "") -> tuple[str, str] | None:
+            url = urljoin(base, url)
+            if url not in saved:
+                saved[url] = None
+                try:
+                    data, mime = fetch(url)
+                    title = name or _title(url, mime, fallback)
+                    saved[url] = self._attach(note_id, role, mime, title, data), title
+                except (httpx.HTTPError, MediaError, OSError, subprocess.SubprocessError) as exc:
+                    log.warning("note %s: %s %s stays a link: %s", note_id, fallback, url, exc)
+            return saved[url]
+
+        def ref(found: tuple[str, str]) -> str:
+            href = html.escape(f"#root/{note_id}?viewMode=attachments&attachmentId={found[0]}")
+            return f'<a class="reference-link" href="{href}">{html.escape(found[1])}</a>'
+
+        def image(url: str) -> tuple[bytes, str]:
+            data, mime = download(self.http, url, MAX_IMAGE_BYTES, "image/")
+            if mime == "image/svg+xml":  # could run script in Trilium's origin
+                raise MediaError("SVG is not stored")
+            return data, mime
+
+        def is_video_link(url: str) -> bool:
+            parts = urlsplit(url)
+            return parts.hostname == "v.redd.it" or bool(VIDEO_FILE.search(parts.path) or VIDEO_STREAM.search(parts.path))
+
+        def video_link(m: re.Match) -> str:
+            href = _attr(HREF, m[1])
+            found = href and is_video_link(urljoin(base, href)) and save(href, self._video, "file", "video")
+            return f"{m[0]} {ref(found)}" if found else m[0]
+
+        def video_tag(m: re.Match) -> str:
+            srcs = [s for s in [_attr(SRC, m[1])] + [_attr(SRC, t) for t in SOURCE_TAG.findall(m[2])] if s]
+            if not srcs:
+                return m[0]
+            poster = _attr(POSTER, m[1])
+            out = f'<img src="{html.escape(poster)}">' if poster else ""
+            found = next(filter(None, (save(s, self._video, "file", "video") for s in srcs)), None)
+            original = f'<a href="{html.escape(urljoin(base, srcs[0]))}">Video</a>'
+            return out + f"<p>{original} {ref(found)}</p>" if found else out + f"<p>{original}</p>"
+
+        def img_tag(m: re.Match) -> str:
+            src = _attr(SRC, m[0])
+            found = src and save(src, image, "image", "image")
+            if not found:
+                return m[0]
+            new = html.escape(f"api/attachments/{found[0]}/image/{quote(found[1], safe='')}")
+            return SRCSET.sub("", SRC.sub(lambda a: f'{a[1]}"{new}"', m[0], count=1))
+
+        if self.video_limit:
+            content = LINK_TAG.sub(video_link, content)
+            content = VIDEO_TAG.sub(video_tag, content)  # Trilium's editor drops <video>, so it becomes links
+        content = IMG_TAG.sub(img_tag, content)
+        for asset in bookmark.get("assets") or ():
+            if asset.get("assetType") == "video" and self.video_limit and self.kk is not None:
+                found = save(f"karakeep:{asset['id']}", lambda _, a=asset: self._karakeep(a), "file", "video",
+                             asset.get("fileName") or "video.mp4")
+                if found:
+                    para = f"<p>Video, saved by Karakeep: {ref(found)}</p>"
+                    content = content.replace("<hr>", para + "<hr>", 1) if "<hr>" in content else content + para
+        return content
+
+
 # ---- One run ----
 
 def sync_once(
-    kk: httpx.Client, tr: httpx.Client, cfg: Config, reddit: SharpSearch | None = None
+    kk: httpx.Client, tr: httpx.Client, cfg: Config, reddit: SharpSearch | None = None,
+    media: Media | None = None,
 ) -> int:
     """Import every pending bookmark; return how many notes were created."""
     bookmarks = pending_bookmarks(kk, cfg)
@@ -610,6 +834,14 @@ def sync_once(
         note_id = create_note(tr, folders.for_today(), title, content)
         for name, value in labels + extra_labels:
             add_label(tr, note_id, name, value)
+        if media is not None:
+            try:  # media never fails an import: the note keeps its links instead
+                stored = media.store(note_id, content, bookmark)
+                if stored != content:
+                    tr.put(f"/notes/{note_id}/content", content=stored,
+                           headers={"Content-Type": "text/plain"}).raise_for_status()
+            except Exception as exc:
+                log.warning("note %s keeps its media as links: %s", note_id, exc)
         mark_done(kk, bookmark["id"], cfg.done_tag)
         created += 1
         log.info("imported %r as %s", title, note_id)
@@ -631,7 +863,7 @@ def main() -> None:
     with karakeep_client(cfg) as kk, trilium_client(cfg) as tr:
         while True:
             try:
-                count = sync_once(kk, tr, cfg, reddit)
+                count = sync_once(kk, tr, cfg, reddit, Media(tr, kk, cfg.max_video_mb))
                 log.info("run finished: %d new note(s)", count)
             except (httpx.HTTPError, RuntimeError) as exc:
                 log.error("run failed: %s", exc)
