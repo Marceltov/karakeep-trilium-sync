@@ -6,7 +6,7 @@ With `SHARP_SEARCH_URL` set, the sync ignores Karakeep's capture of a Reddit pos
 
 That cleanup follows Reddit's page layout of December 2026 and may let some clutter through when Reddit changes it. Share links from the app (`/r/…/s/…`) work too: sharp-search resolves them itself.
 
-Without `SHARP_SEARCH_URL`, or if sharp-search can't fetch the post, the bookmark becomes a note holding just the link, labelled `#fetchedVia=link-only`, like a link whose crawl failed. It isn't retried by itself; [fetch it again](what-gets-imported.md#fetching-a-link-only-note-again) by hand. Link posts carry only the link, so open or fetch the linked article yourself.
+The sync waits 10 seconds between two Reddit posts: fetched faster, Reddit starts answering with its "Prove your humanity" bot check. Without `SHARP_SEARCH_URL`, or if sharp-search can't fetch the post or gets that bot check, the bookmark becomes a note holding just the link, labelled `#fetchedVia=link-only`, like a link whose crawl failed. It isn't retried by itself; [fetch it again](what-gets-imported.md#fetching-a-link-only-note-again) by hand. Link posts carry only the link, so open or fetch the linked article yourself.
 
 ## Running sharp-search
 
