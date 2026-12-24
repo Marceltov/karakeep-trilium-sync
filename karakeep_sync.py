@@ -191,6 +191,8 @@ class SharpSearchError(Exception):
 UNTRUSTED = re.compile(r"\A<untrusted-web-content>\n\n(.*)\n\n</untrusted-web-content>\Z", re.S)
 CONTINUES = re.compile(r"\n\n\[Characters \d+-(\d+) of \d+\. Use offset=\d+ to continue\]\Z")
 PAGE_HEADER = re.compile(r"\A(?:# .*\n)?\S+(?:\n\n|\Z)")  # "# title\nurl", already on the note
+# shortcut: a guess; 27 posts fetched ~1.5 s apart drew Reddit's bot check. Tune if it still shows up.
+PAUSE = 10  # seconds between two pages
 MAX_CHUNKS = 10  # shortcut: a page over 10 chunks (400,000 characters) is cut off; raise if posts get that long
 
 
@@ -208,6 +210,7 @@ class SharpSearch:
         self.session: str | None = None
         self.ids = 0
         self.ready = False
+        self.last_fetch = None  # time.monotonic() of the last page, for PAUSE
 
     def _post(self, method: str, params: dict, notify: bool = False) -> dict:
         message = {"jsonrpc": "2.0", "method": method, "params": params}
@@ -242,6 +245,9 @@ class SharpSearch:
 
     def fetch(self, url: str) -> str:
         """The page as Markdown, without sharp-search's wrapper and header."""
+        if self.last_fetch is not None:
+            time.sleep(max(0, self.last_fetch + PAUSE - time.monotonic()))
+        self.last_fetch = time.monotonic()
         parts, offset = [], 0
         for _ in range(MAX_CHUNKS):
             text = self._chunk(url, offset)
@@ -314,8 +320,9 @@ def _blocks(markdown: str) -> list[str]:
 
 
 # shortcut: matches Reddit's page layout as of 2026-12; breaks when Reddit changes it.
-SUBREDDIT = re.compile(r"\[r/[^\]]+\]\(/r/[^)]+\)")
-USER = re.compile(r"\[(?:u/)?([^\]]+)\]\(/user/[^)]+\)")
+SITE = r"(?:https://www\.reddit\.com)?"  # newer sharp-search releases make links absolute
+SUBREDDIT = re.compile(rf"\[r/[^\]]+\]\({SITE}/r/[^)]+\)")
+USER = re.compile(rf"\[(?:u/)?([^\]]+)\]\({SITE}/user/[^)]+\)")
 AGE = re.compile(r"\d+\s*\w+ ago")
 COMMENT_AGE = re.compile(r"(\[\d+\s*\w+ ago\]\([^)]+\))(?:\s+Edited\s.*)?")
 FLAIR = re.compile(r"\[[^\]]*\]\([^)]*\?f=flair_name[^)]*\)")
@@ -323,7 +330,10 @@ NOISE = re.compile(
     r"\[[Mm]ore repl(?:y|ies)\]\([^)]*\)"  # links to load more replies
     r"|Top \d+% \w+"  # user flair such as "Top 1% Commenter"
     r"|Moderator Announcement.*"
+    r"|Sorry, something went wrong when loading this video\.|View in app"
 )
+# Reddit's bot check, served instead of the post when it suspects a scraper.
+CAPTCHA = re.compile(r"^# Prove your humanity$", re.M)
 SORT_MENU = {"Best", "Top", "New", "Controversial", "Old", "Q&A", "Open comment sort options", "View More"}
 
 
@@ -457,7 +467,12 @@ def render_note(
             if reddit is None:
                 return title, "".join(header), labels + [("fetchedVia", "link-only")]
             try:
-                article = markdown_html(clean_reddit_markdown(reddit.fetch(url)), url)
+                page = clean_reddit_markdown(reddit.fetch(url))
+                if CAPTCHA.search(page):
+                    raise SharpSearchError("Reddit served its bot check instead of the post")
+                if title in ("Reddit", url) and page.startswith("# "):
+                    title = page[2:].split("\n", 1)[0].strip()  # Karakeep only saw the login wall
+                article = markdown_html(page, url)
             except (httpx.HTTPError, SharpSearchError, ValueError, KeyError) as exc:
                 log.warning("Reddit post %s unavailable via sharp-search: %s", url, exc)
                 return title, "".join(header), labels + [("fetchedVia", "link-only")]

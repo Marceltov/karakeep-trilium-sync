@@ -358,7 +358,8 @@ def test_reddit_post_comes_from_sharp_search():
     assert ("fetchedVia", "sharp-search") in labels and ("sourceUrl", POST_URL) in labels
 
 
-def test_long_reddit_post_is_fetched_in_chunks_and_initialized_once():
+def test_long_reddit_post_is_fetched_in_chunks_and_initialized_once(monkeypatch):
+    monkeypatch.setattr(ks, "PAUSE", 0)
     fake = FakeSharpSearch({
         0: wrapped(f"# A post\n{POST_URL}\n\nFirst part ") + "\n\n[Characters 0-40000 of 50000. Use offset=40000 to continue]",
         40000: wrapped("second part"),
@@ -426,8 +427,9 @@ def test_markdown_from_the_page_cannot_inject_html():
     assert "<a" not in out and "javascript:" in out  # left as text, not a link
 
 
-def test_reddit_page_is_cleaned_to_post_and_comments():
-    page = (Path(__file__).parent / "fixtures" / "reddit-hermes.md").read_text()
+@pytest.mark.parametrize("site", ["", "https://www.reddit.com"])  # newer sharp-search makes links absolute
+def test_reddit_page_is_cleaned_to_post_and_comments(site):
+    page = (Path(__file__).parent / "fixtures" / "reddit-hermes.md").read_text().replace("](/", f"]({site}/")
     _, content, _ = ks.render_note(reddit_bookmark(), FakeSharpSearch({0: page}).client())
     assert "<li></li>" not in content
     assert "<td>17.7 s</td>" in content and '<figure class="table"><table>' in content
@@ -438,10 +440,48 @@ def test_reddit_page_is_cleaned_to_post_and_comments():
     assert '<strong><a href="https://www.reddit.com/user/jiggygent/">jiggygent</a></strong> · ' in content
     for noise in ("Skip to main content", "Showcase", ">Ad<", "Grand Theft Auto", "sparkasse", "Order Now",
                   "Join the most real place", "Continue with", "By continuing", "Open comment sort options",
-                  "Controversial", "Reddit, Inc.", "Privacy Policy", "more repl", "Edited", "Top 1%", "Comments Section"):
+                  "Controversial", "Reddit, Inc.", "Privacy Policy", "more repl", "Edited", "Top 1%", "Comments Section",
+                  "AutoModerator", "RockstarGames_", "sparkasse"):
         assert noise not in content, noise
 
 
 def test_fix_markdown_leaves_code_blocks_alone():
     md = "```\n-\n\nkeep\n| a | b\n```"
     assert ks.fix_markdown(md) == md
+
+
+CAPTCHA_PAGE = (
+    f"# Reddit\n{POST_URL}\n\n# Prove your humanity\n\nWe're committed to safety and security. But not for bots."
+    " Complete the challenge below and let us know you're a real person.\n\n"
+    "[User Agreement](https://www.reddit.com/help/useragreement)"
+)
+
+
+def test_reddit_bot_check_becomes_link_only_note():
+    _, content, labels = ks.render_note(reddit_bookmark(), FakeSharpSearch({0: wrapped(CAPTCHA_PAGE)}).client())
+    assert "humanity" not in content and POST_URL in content
+    assert [v for n, v in labels if n == "fetchedVia"] == ["link-only"]
+
+
+@pytest.mark.parametrize("bookmark_title", ["Reddit", POST_URL])
+def test_reddit_note_takes_the_post_title_when_karakeep_has_none(bookmark_title):
+    bm = reddit_bookmark()
+    bm["title"] = bookmark_title
+    page = wrapped(f"# x\n{POST_URL}\n\n[r/selfhosted](/r/selfhosted/)\n\n#  The real title\n\nBody")
+    title, _, _ = ks.render_note(bm, FakeSharpSearch({0: page}).client())
+    assert title == "The real title"
+
+
+def test_reddit_video_notice_is_dropped():
+    page = wrapped(f"# x\n{POST_URL}\n\n# Title\n\nSorry, something went wrong when loading this video.\n\nView in app\n\nBody")
+    _, content, _ = ks.render_note(reddit_bookmark(), FakeSharpSearch({0: page}).client())
+    assert "video" not in content and "View in app" not in content and "<p>Body</p>" in content
+
+
+def test_pages_are_fetched_with_a_pause_between_them(monkeypatch):
+    slept = []
+    monkeypatch.setattr(ks.time, "sleep", slept.append)
+    client = FakeSharpSearch({0: wrapped(f"# A post\n{POST_URL}\n\nPost body")}).client()
+    client.fetch(POST_URL)
+    client.fetch(POST_URL)
+    assert len(slept) == 1 and ks.PAUSE - 1 < slept[0] <= ks.PAUSE
