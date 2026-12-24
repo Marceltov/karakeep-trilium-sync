@@ -25,14 +25,20 @@ if tagging the bookmark failed. All configuration is environment variables; see
 Config.from_env and the README.
 """
 
+import heapq
+import hmac
 import html
+import itertools
+import json
 import logging
 import os
 import shlex
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 
@@ -76,6 +82,11 @@ class Config:
     folder_labels: str = ""               # labels for new folders; {name} = folder title
     note_labels: str = ""                 # extra labels on every imported note
     interval: int = 900                   # seconds between runs; 0 = run once
+    karakeep_url: str = ""                # where people open Karakeep; "" = karakeep_addr
+    webhook_url: str = ""                 # the URL Karakeep calls; "" = no webhook
+    webhook_token: str = ""               # Karakeep sends it as a bearer token
+    webhook_port: int = 8090
+    webhook_bind: str = "0.0.0.0"
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -93,8 +104,15 @@ class Config:
             folder=env("TRILIUM_FOLDER", "").strip("/"),
             folder_labels=env("TRILIUM_FOLDER_LABELS", ""),
             note_labels=env("TRILIUM_NOTE_LABELS", ""),
-            interval=int(env("SYNC_INTERVAL", cls.interval)),
+            karakeep_url=env("KARAKEEP_URL", "").rstrip("/"),
+            webhook_url=env("WEBHOOK_URL", ""),
+            webhook_token=env("WEBHOOK_TOKEN", ""),
+            webhook_port=int(env("WEBHOOK_PORT", cls.webhook_port)),
+            webhook_bind=env("WEBHOOK_BIND", cls.webhook_bind),
         )
+        # the periodic run is only the fallback once Karakeep calls the sync
+        cfg.interval = int(env("SYNC_INTERVAL", 3600 if cfg.webhook_url else cls.interval))
+        cfg.karakeep_url = cfg.karakeep_url or cfg.karakeep_addr
         cfg.validate()
         return cfg
 
@@ -103,6 +121,13 @@ class Config:
             raise ValueError("set KARAKEEP_TAG or KARAKEEP_LIST")
         parse_labels(self.note_labels)
         parse_labels(self.folder_labels.replace("{name}", "x"))
+        if self.webhook_url:
+            if not self.webhook_token:
+                raise ValueError("WEBHOOK_URL needs WEBHOOK_TOKEN")
+            if len(self.webhook_token) > 100:
+                raise ValueError("WEBHOOK_TOKEN is longer than Karakeep's 100 characters")
+            if self.interval == 0:
+                raise ValueError("SYNC_INTERVAL=0 runs once and exits; it can't serve WEBHOOK_URL")
 
     @property
     def etapi_url(self) -> str:
@@ -190,7 +215,28 @@ def _link(url: str) -> str:
     return f'<a href="{u}">{html.escape(url)}</a>'
 
 
-def render_note(bookmark: dict) -> tuple[str, str, list[tuple[str, str]]] | None:
+def fetch_highlights(kk: httpx.Client, bookmark_id: str) -> list[dict]:
+    resp = kk.get(f"/bookmarks/{bookmark_id}/highlights").raise_for_status()
+    return sorted(resp.json()["highlights"], key=lambda h: h.get("startOffset") or 0)
+
+
+def _extras(bookmark: dict, highlights) -> str:
+    """Karakeep's AI summary and the bookmark's highlights, above the article."""
+    out = []
+    if bookmark.get("summary"):
+        out.append(f"<h2>Summary (Karakeep AI)</h2>{_paragraphs(bookmark['summary'])}")
+    if highlights:
+        out.append("<h2>Highlights</h2>")
+        for h in highlights:
+            out.append(f"<blockquote><p>{html.escape(h.get('text') or '')}</p></blockquote>")
+            if h.get("note"):
+                out.append(_paragraphs(h["note"]))
+    return "".join(out)
+
+
+def render_note(
+    bookmark: dict, highlights=(), karakeep_url: str = ""
+) -> tuple[str, str, list[tuple[str, str]]] | None:
     """(title, html, labels) for a bookmark, or None if it isn't ready yet.
 
     A link whose crawl is still pending is retried on the next run. A link whose
@@ -200,6 +246,9 @@ def render_note(bookmark: dict) -> tuple[str, str, list[tuple[str, str]]] | None
     kind = content.get("type")
     labels = [("karakeepId", bookmark["id"])]
     header = []
+    if karakeep_url:
+        view = f"{karakeep_url}/dashboard/preview/{bookmark['id']}"
+        header.append(f"<p>Karakeep: {_link(view)}</p>")
     if bookmark.get("note"):
         header.append(
             f"<blockquote><p><strong>Note from the bookmark:</strong></p>"
@@ -219,6 +268,7 @@ def render_note(bookmark: dict) -> tuple[str, str, list[tuple[str, str]]] | None
         if content.get("datePublished"):
             meta.append(f"Published: {_day(content['datePublished'])}")
         header.append(f"<p>{'<br>'.join(meta)}</p>")
+        header.append(_extras(bookmark, highlights))
         article = content.get("htmlContent")
         if article:
             labels += [
@@ -234,6 +284,7 @@ def render_note(bookmark: dict) -> tuple[str, str, list[tuple[str, str]]] | None
         if content.get("sourceUrl"):
             labels.append(("sourceUrl", content["sourceUrl"]))
             header.append(f"<p>Source: {_link(content['sourceUrl'])}</p>")
+        header.append(_extras(bookmark, highlights))
         return title, "".join(header) + _paragraphs(text), labels
 
     if kind == "asset":
@@ -243,6 +294,7 @@ def render_note(bookmark: dict) -> tuple[str, str, list[tuple[str, str]]] | None
             header.append(f"<p>Source: {_link(content['sourceUrl'])}</p>")
         name = html.escape(content.get("fileName") or content.get("assetType") or "file")
         header.append(f"<p>Extracted text of {name} (the file itself stays in Karakeep).</p>")
+        header.append(_extras(bookmark, highlights))
         labels += [("fetchedOn", _day(bookmark.get("createdAt"))), ("fetchedVia", "karakeep")]
         return title, "".join(header) + "<hr>" + _paragraphs(content.get("content") or ""), labels
 
@@ -324,6 +376,30 @@ def already_imported(tr: httpx.Client, parent_id: str, bookmark_id: str) -> bool
 
 # ---- One run ----
 
+def import_bookmark(
+    kk: httpx.Client, tr: httpx.Client, cfg: Config, parent_id: str, folders: "Folders",
+    bookmark: dict,
+) -> str | None:
+    """Import one bookmark; return the new note's id, or None if there was nothing to do."""
+    if cfg.done_tag and any(t["name"] == cfg.done_tag for t in bookmark.get("tags", [])):
+        return None
+    if already_imported(tr, parent_id, bookmark["id"]):
+        mark_done(kk, bookmark["id"], cfg.done_tag)
+        return None
+    if (bookmark.get("content") or {}).get("crawlStatus") == "pending":
+        return None  # retried on the next run
+    rendered = render_note(bookmark, fetch_highlights(kk, bookmark["id"]), cfg.karakeep_url)
+    if rendered is None:
+        return None
+    title, content, labels = rendered
+    note_id = create_note(tr, folders.for_today(), title, content)
+    for name, value in labels + parse_labels(cfg.note_labels):
+        add_label(tr, note_id, name, value)
+    mark_done(kk, bookmark["id"], cfg.done_tag)
+    log.info("imported %r as %s", title, note_id)
+    return note_id
+
+
 def sync_once(kk: httpx.Client, tr: httpx.Client, cfg: Config) -> int:
     """Import every pending bookmark; return how many notes were created."""
     bookmarks = pending_bookmarks(kk, cfg)
@@ -333,25 +409,178 @@ def sync_once(kk: httpx.Client, tr: httpx.Client, cfg: Config) -> int:
         return 0
     parent_id = resolve_parent(tr, cfg)
     folders = Folders(tr, cfg, parent_id)
-    extra_labels = parse_labels(cfg.note_labels)
-    created = 0
-    for bookmark in bookmarks:
-        if cfg.done_tag and any(t["name"] == cfg.done_tag for t in bookmark.get("tags", [])):
-            continue
-        if already_imported(tr, parent_id, bookmark["id"]):
-            mark_done(kk, bookmark["id"], cfg.done_tag)
-            continue
-        rendered = render_note(bookmark)
-        if rendered is None:
-            continue
-        title, content, labels = rendered
-        note_id = create_note(tr, folders.for_today(), title, content)
-        for name, value in labels + extra_labels:
-            add_label(tr, note_id, name, value)
-        mark_done(kk, bookmark["id"], cfg.done_tag)
-        created += 1
-        log.info("imported %r as %s", title, note_id)
-    return created
+    return sum(
+        import_bookmark(kk, tr, cfg, parent_id, folders, b) is not None for b in bookmarks
+    )
+
+
+def _wanted(kk: httpx.Client, cfg: Config, bookmark: dict) -> bool:
+    """Whether the bookmark carries the tag or sits in the list the sync imports."""
+    if cfg.list_name:
+        list_id = find_list_id(kk, cfg.list_name)
+        lists = kk.get(f"/bookmarks/{bookmark['id']}/lists").raise_for_status().json()["lists"]
+        return list_id is not None and any(lst["id"] == list_id for lst in lists)
+    return any(t["name"] == cfg.tag for t in bookmark.get("tags", []))
+
+
+def import_by_id(
+    kk: httpx.Client, tr: httpx.Client, cfg: Config, bookmark_id: str, wait_for_summary: bool
+) -> str:
+    """Import the bookmark a webhook named, under the same rules as a run.
+
+    Returns "created", "skipped", "not ready" (crawl pending) or "summary pending".
+    """
+    resp = kk.get(f"/bookmarks/{bookmark_id}", params={"includeContent": "true"})
+    if resp.status_code == 404:
+        return "skipped"  # deleted since the call
+    bookmark = resp.raise_for_status().json()
+    if not _wanted(kk, cfg, bookmark):
+        return "skipped"
+    if cfg.done_tag and any(t["name"] == cfg.done_tag for t in bookmark.get("tags", [])):
+        return "skipped"
+    if wait_for_summary and bookmark.get("summarizationStatus") == "pending":
+        return "summary pending"
+    if (bookmark.get("content") or {}).get("crawlStatus") == "pending":
+        return "not ready"  # its "crawled" call comes later
+    parent_id = resolve_parent(tr, cfg)
+    note_id = import_bookmark(kk, tr, cfg, parent_id, Folders(tr, cfg, parent_id), bookmark)
+    return "created" if note_id else "skipped"
+
+
+# ---- Webhooks ----
+
+WEBHOOK_EVENTS = ["edited", "crawled", "ai tagged"]
+MAX_BODY = 16384
+SUMMARY_RETRIES = 10  # a pending AI summary is waited for this many times...
+SUMMARY_DELAY = 60    # ...this many seconds apart, then the note is made without it
+
+
+class Jobs:
+    """Bookmark ids to import, each due at a time; safe across threads."""
+
+    def __init__(self):
+        self._heap: list = []
+        self._seq = itertools.count()
+        self._cond = threading.Condition()
+
+    def put(self, bookmark_id: str, attempt: int = 0, delay: float = 0) -> None:
+        """Queue a bookmark, unless it's queued already (one event per change is enough)."""
+        with self._cond:
+            if any(job[2] == bookmark_id for job in self._heap):
+                return
+            due = time.monotonic() + delay
+            heapq.heappush(self._heap, (due, next(self._seq), bookmark_id, attempt))
+            self._cond.notify()
+
+    def next(self, timeout: float) -> tuple[str, int] | None:
+        """The earliest due job, or None once timeout seconds pass without one."""
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                now = time.monotonic()
+                if self._heap and self._heap[0][0] <= now:
+                    _, _, bookmark_id, attempt = heapq.heappop(self._heap)
+                    return bookmark_id, attempt
+                if now >= deadline:
+                    return None
+                wake = min(deadline, self._heap[0][0]) if self._heap else deadline
+                self._cond.wait(wake - now)
+
+
+def make_server(cfg: Config, jobs: Jobs) -> ThreadingHTTPServer:
+    """POST /webhook queues the bookmark Karakeep names; GET /health answers 200."""
+    expected = f"Bearer {cfg.webhook_token}".encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 10  # a silent client can't hold a thread forever
+
+        def _reply(self, code: int) -> None:
+            self.send_response(code)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            self._reply(200 if self.path == "/health" else 404)
+
+        def _not_allowed(self):
+            self._reply(405)
+
+        do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _not_allowed
+
+        def do_POST(self):
+            if self.path != "/webhook":
+                return self._reply(404)
+            given = self.headers.get("Authorization", "").encode()
+            if not hmac.compare_digest(given, expected):
+                return self._reply(401)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self._reply(400)
+            if length < 0:
+                return self._reply(400)
+            if length > MAX_BODY:
+                self.close_connection = True
+                return self._reply(413)
+            try:
+                body = json.loads(self.rfile.read(length))
+            except ValueError:
+                return self._reply(400)
+            bookmark_id = body.get("bookmarkId") if isinstance(body, dict) else None
+            if not isinstance(bookmark_id, str) or not bookmark_id:
+                return self._reply(400)
+            if body.get("operation") != "deleted":  # notes stay; see the docs
+                jobs.put(bookmark_id)
+                log.debug("queued %s (%s)", bookmark_id, body.get("operation"))
+            self._reply(202)
+
+        def log_message(self, format, *args):
+            log.debug("webhook: " + format, *args)
+
+    return ThreadingHTTPServer((cfg.webhook_bind, cfg.webhook_port), Handler)
+
+
+def handle_job(
+    kk: httpx.Client, tr: httpx.Client, cfg: Config, jobs: Jobs, bookmark_id: str, attempt: int
+) -> None:
+    try:
+        outcome = import_by_id(kk, tr, cfg, bookmark_id, attempt < SUMMARY_RETRIES)
+    except Exception as exc:  # anyone with the token can name a bookmark: never crash on one
+        log.error("webhook import of %s failed: %r (the next run retries it)", bookmark_id, exc)
+        return
+    if outcome == "summary pending":
+        jobs.put(bookmark_id, attempt + 1, SUMMARY_DELAY)
+    log.info("webhook for %s: %s", bookmark_id, outcome)
+
+
+def _trpc(kk: httpx.Client, cfg: Config, proc: str, payload=None) -> dict:
+    # shortcut: Karakeep's internal tRPC API (no REST route for webhooks), may break on a Karakeep upgrade; switch when Karakeep adds REST
+    url = f"{cfg.karakeep_addr}/api/trpc/webhooks.{proc}"
+    resp = kk.post(url, json={"json": payload}) if payload is not None else kk.get(url)
+    return resp.raise_for_status().json()["result"]["data"]["json"]
+
+
+def register_webhook(kk: httpx.Client, cfg: Config) -> str:
+    """Create or update this sync's webhook in Karakeep: "created", "updated" or "failed"."""
+    try:
+        hooks = _trpc(kk, cfg, "list")["webhooks"]
+        mine = next((h for h in hooks if h["url"] == cfg.webhook_url), None)
+        hook = {"events": WEBHOOK_EVENTS, "token": cfg.webhook_token}
+        if mine:
+            _trpc(kk, cfg, "update", {"webhookId": mine["id"], **hook})
+            outcome = "updated"
+        else:
+            _trpc(kk, cfg, "create", {"url": cfg.webhook_url, **hook})
+            outcome = "created"
+    except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+        log.warning(
+            "could not register the webhook in Karakeep (%s); give the API key the "
+            "'webhooks' scope, or add it by hand in Karakeep under Settings > Webhooks. "
+            "Until then the periodic run imports.", exc,
+        )
+        return "failed"
+    log.info("webhook %s in Karakeep: %s", outcome, cfg.webhook_url)
+    return outcome
 
 
 def main() -> None:
@@ -366,7 +595,16 @@ def main() -> None:
         log.error("invalid configuration: %s", exc)
         sys.exit(2)
     with karakeep_client(cfg) as kk, trilium_client(cfg) as tr:
+        jobs = None
+        if cfg.webhook_url:
+            jobs = Jobs()
+            server = make_server(cfg, jobs)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            log.info("listening for webhooks on %s:%d", cfg.webhook_bind, cfg.webhook_port)
+        registered = False
         while True:
+            if jobs is not None and not registered:  # Karakeep may still be starting
+                registered = register_webhook(kk, cfg) != "failed"
             try:
                 count = sync_once(kk, tr, cfg)
                 log.info("run finished: %d new note(s)", count)
@@ -376,7 +614,15 @@ def main() -> None:
                     sys.exit(1)
             if cfg.interval == 0:
                 return
-            time.sleep(cfg.interval)
+            next_run = time.monotonic() + cfg.interval
+            if jobs is None:
+                time.sleep(cfg.interval)
+                continue
+            # one worker: webhook imports and runs never overlap
+            while (left := next_run - time.monotonic()) > 0:
+                job = jobs.next(left)
+                if job:
+                    handle_job(kk, tr, cfg, jobs, *job)
 
 
 if __name__ == "__main__":

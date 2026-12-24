@@ -10,7 +10,9 @@ Each bookmark becomes one text note, titled with the bookmark's title (or the pa
 | Text | The text, as paragraphs | `#karakeepId`, `#sourceUrl` if set |
 | PDF or image | The text Karakeep extracted; the file stays in Karakeep | `#karakeepId`, `#sourceUrl` if set, `#fetchedOn`, `#fetchedVia=karakeep` |
 
-The bookmark's own note, if you wrote one, is quoted at the top. Images in the article stay links to their original URLs; nothing is downloaded into Trilium. Your `TRILIUM_NOTE_LABELS` are added after these labels.
+Every note starts with a link back to the bookmark in Karakeep. The bookmark's own note, if you wrote one, is quoted below it, followed by the source link and details from the table. Then come Karakeep's AI summary, if the bookmark has one, and your highlights in the order they appear in the text, each with its comment, and then the content itself.
+
+Karakeep writes summaries only if its `INFERENCE_ENABLE_AUTO_SUMMARIZATION` is on (it's off by default), or when you ask for one on the bookmark. Images in the article stay links to their original URLs; nothing is downloaded into Trilium. Your `TRILIUM_NOTE_LABELS` are added after these labels.
 
 ## Fetching a link-only note again
 
@@ -21,8 +23,6 @@ A note labelled `#fetchedVia=link-only` holds just the link: Karakeep's crawl fa
 
 The next run imports the bookmark again.
 
-Highlights and Karakeep's AI tags and summaries aren't copied.
-
 ## Each bookmark once
 
 After importing, the sync tags the bookmark `KARAKEEP_DONE_TAG` and skips it from then on.
@@ -30,6 +30,10 @@ After importing, the sync tags the bookmark `KARAKEEP_DONE_TAG` and skips it fro
 Independently of that tag, a bookmark that already has a note with its `#karakeepId` below the parent is never imported again. If a run fails after creating the note but before tagging the bookmark, the next run only adds the tag. The same holds with an empty done tag.
 
 To import a bookmark again, delete its note in Trilium, then remove the done tag in Karakeep.
+
+## Later changes
+
+A note is written once. Highlights, a summary or edits added in Karakeep after the import don't reach it, and deleting the bookmark leaves the note. To bring in what changed, re-import the bookmark as above.
 
 ## Timing
 
