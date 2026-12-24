@@ -127,6 +127,6 @@ docker restart karakeep-trilium-sync
 
 ## Next steps
 
-- Save on Reddit and have it land in Trilium: [Reddit](reddit.md).
+- How Reddit posts are imported: [Reddit](reddit.md).
 - See what each kind of bookmark turns into: [What gets imported](what-gets-imported.md).
 - Run it from cron, update it, fix errors: [Operations](operations.md).

@@ -24,7 +24,7 @@ services:
 
 - [Getting started](https://karakeep-trilium-sync.marceltov.de/getting-started/): from API keys to the first imported bookmark
 - [Configuration](https://karakeep-trilium-sync.marceltov.de/configuration/): every setting, folders, labels and examples
-- [Reddit](https://karakeep-trilium-sync.marceltov.de/reddit/): importing Reddit posts despite Reddit's login wall
+- [Reddit](https://karakeep-trilium-sync.marceltov.de/reddit/): how Reddit posts are imported
 
 ## License
 

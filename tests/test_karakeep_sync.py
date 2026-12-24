@@ -2,7 +2,6 @@
 
 import json
 from datetime import date
-from pathlib import Path
 
 import httpx
 import pytest
@@ -262,14 +261,14 @@ def test_config_from_env(monkeypatch):
     for k, v in {
         "KARAKEEP_API_ADDR": "https://kk.example/", "KARAKEEP_API_KEY": "k",
         "TRILIUM_ETAPI_TOKEN": "t", "TRILIUM_SERVER_URL": "http://tr:8080",
-        "TRILIUM_FOLDER": "/%Y/", "SHARP_SEARCH_URL": "http://sharp-search:8080/mcp", "SYNC_INTERVAL": "0",
+        "TRILIUM_FOLDER": "/%Y/", "SYNC_INTERVAL": "0",
     }.items():
         monkeypatch.setenv(k, v)
     cfg = ks.Config.from_env()
     assert cfg.karakeep_addr == "https://kk.example"
     assert cfg.etapi_url == "http://tr:8080/etapi"
     assert (cfg.tag, cfg.done_tag, cfg.parent_note) == ("trilium", "trilium-imported", "root")
-    assert cfg.folder == "%Y" and cfg.sharp_search_url == "http://sharp-search:8080/mcp" and cfg.interval == 0
+    assert cfg.folder == "%Y" and cfg.interval == 0
 
 
 @pytest.mark.parametrize("env", [
@@ -310,178 +309,17 @@ def test_unknown_content_type_skipped():
 POST_URL = "https://www.reddit.com/r/selfhosted/comments/abc123/a_post/"
 
 
-def wrapped(text):
-    return f"<untrusted-web-content>\n\n{text}\n\n</untrusted-web-content>"
+def test_reddit_link_is_a_normal_karakeep_note():
+    bm = link_bookmark("r1", url=POST_URL, title="A post", author="someone", publisher="r/selfhosted",
+                       datePublished="2026-12-01T10:00:00Z", htmlContent="<p>Post body</p><p>A comment</p>")
+    title, content, labels = ks.render_note(bm)
+    assert title == "A post"
+    assert "Publisher: r/selfhosted" in content and "Author: someone" in content
+    assert "<p>Post body</p><p>A comment</p>" in content
+    assert ("fetchedVia", "karakeep") in labels and ("sourceUrl", POST_URL) in labels
 
 
-class FakeSharpSearch:
-    """sharp-search's MCP endpoint: one JSON answer per POST, refuses foreign origins."""
-
-    def __init__(self, chunks):
-        self.chunks = chunks  # offset -> tool result text, or an exception to raise
-        self.calls = []
-
-    def handler(self, request):
-        assert request.url.path == "/mcp" and "origin" not in request.headers
-        message = json.loads(request.content)
-        method = message["method"]
-        self.calls.append(method)
-        if method == "notifications/initialized":
-            return httpx.Response(202)
-        if method == "initialize":
-            return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": {}})
-        args = message["params"]["arguments"]
-        assert message["params"]["name"] == "fetch" and args["url"] == POST_URL
-        chunk = self.chunks[args.get("offset", 0)]
-        if isinstance(chunk, Exception):
-            return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": {
-                "content": [{"type": "text", "text": str(chunk)}], "isError": True}})
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": {
-            "content": [{"type": "text", "text": chunk}]}})
-
-    def client(self):
-        return ks.SharpSearch("http://sharp-search:8080/mcp", httpx.MockTransport(self.handler))
-
-
-def reddit_bookmark(url=POST_URL):
-    return link_bookmark("r1", url=url, title="A post", author="Log In", publisher="Log In",
-                         htmlContent="<p>Let us know your cookie preferences</p>")
-
-
-def test_reddit_post_comes_from_sharp_search():
-    fake = FakeSharpSearch({0: wrapped(f"# A post : selfhosted\n{POST_URL}\n\nPost **body** & more\n\nA comment")})
-    title, content, labels = ks.render_note(reddit_bookmark(), fake.client())
-    assert fake.calls == ["initialize", "notifications/initialized", "tools/call"]
-    assert "cookie preferences" not in content and "Log In" not in content
-    assert "A post : selfhosted" not in content  # sharp-search's header is dropped; the note has title and link
-    assert content.endswith("<hr><p>Post <strong>body</strong> &amp; more</p>\n<p>A comment</p>\n")
-    assert ("fetchedVia", "sharp-search") in labels and ("sourceUrl", POST_URL) in labels
-
-
-def test_long_reddit_post_is_fetched_in_chunks_and_initialized_once(monkeypatch):
-    monkeypatch.setattr(ks, "PAUSE", 0)
-    fake = FakeSharpSearch({
-        0: wrapped(f"# A post\n{POST_URL}\n\nFirst part ") + "\n\n[Characters 0-40000 of 50000. Use offset=40000 to continue]",
-        40000: wrapped("second part"),
-    })
-    client = fake.client()
-    _, content, _ = ks.render_note(reddit_bookmark(), client)
-    assert "<p>First part second part</p>" in content
-    ks.render_note(reddit_bookmark(), client)
-    assert fake.calls.count("initialize") == 1
-
-
-@pytest.mark.parametrize("chunk", [
-    RuntimeError("Reddit blocked the request"),
-    wrapped(f"# A post\n{POST_URL}") + "\n\n(the page has no text)",
-    f"# A post\n{POST_URL}\n\n(the page has no text)",
-])
-def test_failed_reddit_fetch_becomes_link_only_note(chunk):
-    _, content, labels = ks.render_note(reddit_bookmark(), FakeSharpSearch({0: chunk}).client())
-    assert "<hr>" not in content and POST_URL in content and "Log In" not in content
-    assert [v for n, v in labels if n == "fetchedVia"] == ["link-only"]
-
-
-def test_reddit_post_without_wrapper_from_older_sharp_search():
-    fake = FakeSharpSearch({0: f"# A post\n{POST_URL}\n\nPost body"})
-    _, content, labels = ks.render_note(reddit_bookmark(), fake.client())
-    assert content.endswith("<hr><p>Post body</p>\n")
-    assert ("fetchedVia", "sharp-search") in labels
-
-
-def test_unreachable_sharp_search_becomes_link_only_note():
-    def down(request):
-        raise httpx.ConnectError("connection refused")
-
-    client = ks.SharpSearch("http://sharp-search:8080/mcp", httpx.MockTransport(down))
-    _, content, labels = ks.render_note(reddit_bookmark(), client)
-    assert "<hr>" not in content and POST_URL in content and ("fetchedVia", "link-only") in labels
-
-
-def test_reddit_without_sharp_search_is_a_link_only_note():
-    _, content, labels = ks.render_note(reddit_bookmark("https://www.reddit.com/r/x/s/clJwh8lJvL"), None)
-    assert "cookie preferences" not in content and "/r/x/s/clJwh8lJvL" in content
-    assert [v for n, v in labels if n == "fetchedVia"] == ["link-only"]
-
-
-def test_markdown_becomes_trilium_html():
-    out = ks.markdown_html(
-        "**bold** [sub](/r/hermesagent/) [ext](https://example.com/a)\n\n- one\n- two\n\n"
-        "| a | b |\n|---|---|\n| 1 | 2 |\n\n```\ncode\n```\n",
-        "https://www.reddit.com/r/hermesagent/s/Q3gyCdSvZW",
-    )
-    assert "<strong>bold</strong>" in out
-    assert '<a href="https://www.reddit.com/r/hermesagent/">sub</a>' in out
-    assert '<a href="https://example.com/a">ext</a>' in out
-    assert "<ul>\n<li>one</li>\n<li>two</li>\n</ul>" in out
-    assert '<figure class="table"><table>' in out and "</table></figure>" in out
-    assert '<pre><code class="language-text-plain">code\n</code></pre>' in out
-
-
-def test_markdown_from_the_page_cannot_inject_html():
-    out = ks.markdown_html(
-        '<script>alert(1)</script>\n\n<img src=x onerror="alert(1)">\n\n[click](javascript:alert(1))',
-        POST_URL,
-    )
-    assert "<script" not in out and "<img" not in out and "&lt;script&gt;" in out
-    assert "<a" not in out and "javascript:" in out  # left as text, not a link
-
-
-@pytest.mark.parametrize("site", ["", "https://www.reddit.com"])  # newer sharp-search makes links absolute
-def test_reddit_page_is_cleaned_to_post_and_comments(site):
-    page = (Path(__file__).parent / "fixtures" / "reddit-hermes.md").read_text().replace("](/", f"]({site}/")
-    _, content, _ = ks.render_note(reddit_bookmark(), FakeSharpSearch({0: page}).client())
-    assert "<li></li>" not in content
-    assert "<td>17.7 s</td>" in content and '<figure class="table"><table>' in content
-    assert "<h2>TL;DR</h2>\n<ul>\n<li>Hardware: RTX 4070 SUPER" in content
-    assert "<p>r/hermesagent · u/__smb · 6d ago</p>" in content
-    assert "<h2>Comments</h2>" in content
-    assert "Hermes summary of the discussion so far" in content and "I hope to find a post like this" in content
-    assert '<strong><a href="https://www.reddit.com/user/jiggygent/">jiggygent</a></strong> · ' in content
-    for noise in ("Skip to main content", "Showcase", ">Ad<", "Grand Theft Auto", "sparkasse", "Order Now",
-                  "Join the most real place", "Continue with", "By continuing", "Open comment sort options",
-                  "Controversial", "Reddit, Inc.", "Privacy Policy", "more repl", "Edited", "Top 1%", "Comments Section",
-                  "AutoModerator", "RockstarGames_", "sparkasse"):
-        assert noise not in content, noise
-
-
-def test_fix_markdown_leaves_code_blocks_alone():
-    md = "```\n-\n\nkeep\n| a | b\n```"
-    assert ks.fix_markdown(md) == md
-
-
-CAPTCHA_PAGE = (
-    f"# Reddit\n{POST_URL}\n\n# Prove your humanity\n\nWe're committed to safety and security. But not for bots."
-    " Complete the challenge below and let us know you're a real person.\n\n"
-    "[User Agreement](https://www.reddit.com/help/useragreement)"
-)
-
-
-def test_reddit_bot_check_becomes_link_only_note():
-    _, content, labels = ks.render_note(reddit_bookmark(), FakeSharpSearch({0: wrapped(CAPTCHA_PAGE)}).client())
-    assert "humanity" not in content and POST_URL in content
-    assert [v for n, v in labels if n == "fetchedVia"] == ["link-only"]
-
-
-@pytest.mark.parametrize("bookmark_title", ["Reddit", POST_URL])
-def test_reddit_note_takes_the_post_title_when_karakeep_has_none(bookmark_title):
-    bm = reddit_bookmark()
-    bm["title"] = bookmark_title
-    page = wrapped(f"# x\n{POST_URL}\n\n[r/selfhosted](/r/selfhosted/)\n\n#  The real title\n\nBody")
-    title, _, _ = ks.render_note(bm, FakeSharpSearch({0: page}).client())
-    assert title == "The real title"
-
-
-def test_reddit_video_notice_is_dropped():
-    page = wrapped(f"# x\n{POST_URL}\n\n# Title\n\nSorry, something went wrong when loading this video.\n\nView in app\n\nBody")
-    _, content, _ = ks.render_note(reddit_bookmark(), FakeSharpSearch({0: page}).client())
-    assert "video" not in content and "View in app" not in content and "<p>Body</p>" in content
-
-
-def test_pages_are_fetched_with_a_pause_between_them(monkeypatch):
-    slept = []
-    monkeypatch.setattr(ks.time, "sleep", slept.append)
-    client = FakeSharpSearch({0: wrapped(f"# A post\n{POST_URL}\n\nPost body")}).client()
-    client.fetch(POST_URL)
-    client.fetch(POST_URL)
-    assert len(slept) == 1 and ks.PAUSE - 1 < slept[0] <= ks.PAUSE
+def test_reddit_link_with_empty_crawl_is_link_only():
+    _, content, labels = ks.render_note(link_bookmark("r1", url=POST_URL, htmlContent=None))
+    assert f'href="{POST_URL}"' in content and "<hr>" not in content
+    assert ("fetchedVia", "link-only") in labels

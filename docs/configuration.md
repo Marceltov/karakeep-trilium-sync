@@ -30,7 +30,6 @@ All configuration is environment variables. Only the addresses and credentials o
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SHARP_SEARCH_URL` | | sharp-search's MCP endpoint, e.g. `http://sharp-search:8080/mcp`, for Reddit posts; empty makes them link-only notes. See [Reddit](reddit.md) |
 | `SYNC_INTERVAL` | `900` | Seconds between runs; `0` runs once and exits (non-zero on failure), for cron |
 | `LOG_LEVEL` | `INFO` | Python log level, e.g. `DEBUG` |
 

@@ -42,7 +42,7 @@ flowchart LR
 
 ## From a bookmark to a wiki page
 
-1. **Collect.** When something is worth keeping, I save it to Karakeep and tag it `trilium`: in the browser with the extension, on the phone through the share sheet. Reddit posts I share to Karakeep from the app; the sync fetches them through sharp-search ([how](reddit.md)).
+1. **Collect.** When something is worth keeping, I save it to Karakeep and tag it `trilium`: in the browser with the extension, on the phone through the share sheet. Reddit posts I share to Karakeep from the app; Karakeep crawls them like any link ([how](reddit.md)).
 2. **Sync.** Within 15 minutes the sync turns the bookmark into a source note under *Sources/2026*, with the article text and the labels `#sourceUrl`, `#fetchedOn` and `#fetchedVia`. In Karakeep the bookmark is now tagged `trilium-imported`.
 3. **Ingest.** To process them, I tell Claude "ingest the new sources". The skill reads the schema note, works through the sources it hasn't ingested yet and writes or updates the summary, concept and entity pages. New pages start as drafts marked AI-assisted, and the sources themselves stay untouched.
 4. **Use.** Instead of searching my bookmarks, I can ask the wiki, e.g. "what do I know about VLANs?", and Claude answers from its pages.
