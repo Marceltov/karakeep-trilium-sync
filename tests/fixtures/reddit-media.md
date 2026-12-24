@@ -21,6 +21,8 @@ Here it is:
 
 ![r/selfhosted - My rack](https://i.redd.it/rack123.jpeg)
 
+[![r/selfhosted - The back](https://preview.redd.it/the-back-v0-back9.jpeg?width=640)](https://i.redd.it/back9.jpeg)
+
 And a tour:
 
 ![Video poster](https://external-preview.redd.it/tour.png?format=pjpg&s=def)

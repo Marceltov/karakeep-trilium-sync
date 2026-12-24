@@ -750,8 +750,9 @@ def test_reddit_page_media_keeps_only_the_posts_own():
     assert '<img src="https://i.redd.it/rack123.jpeg" alt="r/selfhosted - My rack" />' in content
     assert ('<p><img src="https://external-preview.redd.it/tour.png?format=pjpg&amp;s=def" alt="Video poster" />\n'
             '<a href="https://v.redd.it/tour42/HLSPlaylist.m3u8?a=1&amp;f=sd">Video</a></p>') in content
-    assert content.count("<img") == 2
+    assert 'href="https://i.redd.it/back9.jpeg"><img src="https://preview.redd.it/the-back-v0-back9.jpeg' in content
+    assert content.count("<img") == 3
     for author in ("jiggygent", "Kiulg"):
         assert f'<strong><a href="https://www.reddit.com/user/{author}/">{author}</a></strong> · ' in content
-    for noise in ("avatar", "icon", "https://preview.redd.it", "blur", "Media error", "gta6", "Order Now"):
+    for noise in ("avatar", "icon", "rack123.jpeg?width", "blur", "Media error", "gta6", "Order Now"):
         assert noise not in content, noise

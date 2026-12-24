@@ -356,7 +356,7 @@ def clean_reddit_markdown(markdown: str) -> str:
     title = next((i for i, b in enumerate(blocks) if b.startswith("# ")), None)
     if title is None:
         return markdown
-    full = set(re.findall(r"https://i\.redd\.it/([^/?)\s]+)", markdown))
+    full = set(re.findall(r"!\[[^\]]*\]\(https://i\.redd\.it/([^/?)\s]+)", markdown))
 
     def furniture(m: re.Match) -> bool:
         preview = PREVIEW.match(m[2])  # a smaller copy of a full-size i.redd.it image on the page
@@ -894,9 +894,10 @@ def main() -> None:
         sys.exit(2)
     reddit = SharpSearch(cfg.sharp_search_url) if cfg.sharp_search_url else None
     with karakeep_client(cfg) as kk, trilium_client(cfg) as tr:
+        media = Media(tr, kk, cfg.max_video_mb)
         while True:
             try:
-                count = sync_once(kk, tr, cfg, reddit, Media(tr, kk, cfg.max_video_mb))
+                count = sync_once(kk, tr, cfg, reddit, media)
                 log.info("run finished: %d new note(s)", count)
             except (httpx.HTTPError, RuntimeError) as exc:
                 log.error("run failed: %s", exc)
