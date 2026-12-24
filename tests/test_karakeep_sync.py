@@ -38,6 +38,11 @@ class FakeKarakeep:
         self.tags = [{"id": f"t-{n}", "name": n} for n in tags]
         self.lists = [{"id": f"l-{n}", "name": n} for n in lists]
         self.attached = []
+        self.highlights = {}     # bookmark id -> highlights
+        self.memberships = {}    # bookmark id -> list ids
+        self.webhooks = []
+        self.trpc_calls = []
+        self.trpc_status = 200
 
     def _page(self, request):
         if request.url.params.get("cursor") == "p2":
@@ -60,7 +65,28 @@ class FakeKarakeep:
             bid = path.split("/")[2]
             self.attached.append((bid, json.loads(request.content)["tags"][0]["tagName"]))
             return httpx.Response(200, json={"attached": []})
+        if path.startswith("/api/trpc/webhooks."):
+            return self._trpc(request, path.rsplit(".", 1)[1])
+        parts = path.split("/")
+        if request.method == "GET" and len(parts) >= 3 and parts[1] == "bookmarks":
+            bid = parts[2]
+            if parts[3:] == ["highlights"]:
+                return httpx.Response(200, json={"highlights": self.highlights.get(bid, [])})
+            if parts[3:] == ["lists"]:
+                return httpx.Response(200, json={"lists": [
+                    {"id": lid} for lid in self.memberships.get(bid, [])
+                ]})
+            found = next((b for b in self.bookmarks if b["id"] == bid), None)
+            return httpx.Response(200, json=found) if found else httpx.Response(404)
         return httpx.Response(404)
+
+    def _trpc(self, request, proc):
+        if self.trpc_status != 200:
+            return httpx.Response(self.trpc_status, json={"error": {"message": "no"}})
+        body = json.loads(request.content)["json"] if request.method == "POST" else None
+        self.trpc_calls.append((proc, body))
+        result = {"webhooks": self.webhooks} if proc == "list" else {"id": "w-new"}
+        return httpx.Response(200, json={"result": {"data": {"json": result}}})
 
 
 class FakeTrilium:
@@ -121,17 +147,22 @@ class FakeTrilium:
 WIKI = dict(
     tag="wiki", done_tag="wiki-imported", parent_search="#llmWikiPart=sources", folder="%Y",
     folder_labels='#wikiSourceGroup={name} #iconClass="bx bx-folder"',
+    karakeep_url="https://kk.public",
 )
+
+
+def clients(kk_fake, tr_fake):
+    kk = httpx.Client(base_url="http://kk/api/v1", headers={"Authorization": "Bearer kk-key"},
+                      transport=httpx.MockTransport(kk_fake.handler))
+    tr = httpx.Client(base_url="http://trilium/etapi", headers={"Authorization": "etapi-token"},
+                      transport=httpx.MockTransport(tr_fake.handler))
+    return kk, tr
 
 
 def run(kk_fake, tr_fake, **overrides):
     cfg = ks.Config(**{**WIKI, **overrides})
     cfg.validate()
-    kk = httpx.Client(base_url="http://kk/api/v1", headers={"Authorization": "Bearer kk-key"},
-                      transport=httpx.MockTransport(kk_fake.handler))
-    tr = httpx.Client(base_url="http://trilium/etapi", headers={"Authorization": "etapi-token"},
-                      transport=httpx.MockTransport(tr_fake.handler))
-    return ks.sync_once(kk, tr, cfg)
+    return ks.sync_once(*clients(kk_fake, tr_fake), cfg)
 
 
 def test_imports_link_bookmarks_across_pages_into_year_folder():
@@ -271,8 +302,33 @@ def test_config_from_env(monkeypatch):
     assert cfg.folder == "%Y" and cfg.interval == 0
 
 
+def test_webhook_config_from_env(monkeypatch):
+    for k, v in {
+        "KARAKEEP_API_ADDR": "https://kk.example/", "KARAKEEP_API_KEY": "k",
+        "TRILIUM_ETAPI_TOKEN": "t", "WEBHOOK_URL": "http://sync:8090/webhook",
+        "WEBHOOK_TOKEN": "s3cret", "KARAKEEP_URL": "https://kk.public/",
+    }.items():
+        monkeypatch.setenv(k, v)
+    cfg = ks.Config.from_env()
+    assert (cfg.interval, cfg.webhook_port, cfg.karakeep_url) == (3600, 8090, "https://kk.public")
+
+
+def test_karakeep_url_defaults_to_api_addr(monkeypatch):
+    for k, v in {"KARAKEEP_API_ADDR": "https://kk.example/", "KARAKEEP_API_KEY": "k",
+                 "TRILIUM_ETAPI_TOKEN": "t"}.items():
+        monkeypatch.setenv(k, v)
+    cfg = ks.Config.from_env()
+    assert (cfg.karakeep_url, cfg.interval) == ("https://kk.example", 900)
+
+
+HOOK = "http://s/webhook"
+
+
 @pytest.mark.parametrize("env", [
     {"KARAKEEP_API_KEY": ""}, {"TRILIUM_NOTE_LABELS": "unread"},
+    {"WEBHOOK_URL": HOOK},
+    {"WEBHOOK_URL": HOOK, "WEBHOOK_TOKEN": "t", "SYNC_INTERVAL": "0"},
+    {"WEBHOOK_URL": HOOK, "WEBHOOK_TOKEN": "x" * 101},
 ])
 def test_bad_config_is_rejected(monkeypatch, env):
     base = {"KARAKEEP_API_ADDR": "https://kk", "KARAKEEP_API_KEY": "k", "TRILIUM_ETAPI_TOKEN": "t"}
@@ -323,3 +379,175 @@ def test_reddit_link_with_empty_crawl_is_link_only():
     _, content, labels = ks.render_note(link_bookmark("r1", url=POST_URL, htmlContent=None))
     assert f'href="{POST_URL}"' in content and "<hr>" not in content
     assert ("fetchedVia", "link-only") in labels
+
+
+# ---- Link back, summary, highlights ----
+
+def test_note_links_back_to_karakeep():
+    _, content, _ = ks.render_note(link_bookmark("b1"), karakeep_url="https://kk.public")
+    assert 'href="https://kk.public/dashboard/preview/b1"' in content
+
+
+def test_summary_and_highlights_go_above_the_article():
+    bm = {**link_bookmark("b1"), "summary": "Short <b>sum</b>"}
+    highlights = [
+        {"text": "first & foremost", "startOffset": 1, "note": "mine"},
+        {"text": "second", "startOffset": 9, "note": None},
+    ]
+    _, content, _ = ks.render_note(bm, highlights)
+    head, _, article = content.partition("<hr>")
+    assert "Summary (Karakeep AI)" in head and "Short &lt;b&gt;sum&lt;/b&gt;" in head
+    assert head.index("first &amp; foremost") < head.index("second")
+    assert "<p>mine</p>" in head and "Body of b1" in article
+
+
+def test_sync_fetches_highlights_in_text_order():
+    kk, tr = FakeKarakeep([link_bookmark("b1")]), FakeTrilium()
+    kk.highlights["b1"] = [{"text": "later", "startOffset": 9}, {"text": "earlier", "startOffset": 1}]
+    run(kk, tr)
+    (note,) = tr.created().values()
+    assert note["content"].index("earlier") < note["content"].index("later")
+    assert "https://kk.public/dashboard/preview/b1" in note["content"]
+
+
+# ---- Importing one bookmark by id ----
+
+def by_id(kk_fake, tr_fake, bid, wait=True, **overrides):
+    cfg = ks.Config(**{**WIKI, **overrides})
+    return ks.import_by_id(*clients(kk_fake, tr_fake), cfg, bid, wait)
+
+
+def test_import_by_id_creates_one_note():
+    kk, tr = FakeKarakeep([link_bookmark("b1")]), FakeTrilium()
+    assert by_id(kk, tr, "b1") == "created"
+    assert by_id(kk, tr, "b1") == "skipped"  # e.g. "edited" then "crawled"
+    assert len(tr.created()) == 1
+
+
+def test_import_by_id_ignores_untagged_bookmark():
+    kk, tr = FakeKarakeep([{**link_bookmark("b1"), "tags": []}]), FakeTrilium()
+    assert by_id(kk, tr, "b1") == "skipped" and not tr.created()
+
+
+def test_import_by_id_list_membership():
+    kk, tr = FakeKarakeep([link_bookmark("b1"), link_bookmark("b2")], lists=("reading",)), FakeTrilium()
+    kk.memberships["b1"] = ["l-reading"]
+    assert by_id(kk, tr, "b1", list_name="reading") == "created"
+    assert by_id(kk, tr, "b2", list_name="reading") == "skipped"
+
+
+def test_import_by_id_deleted_bookmark():
+    assert by_id(FakeKarakeep([]), FakeTrilium(), "gone") == "skipped"
+
+
+def test_import_by_id_waits_for_summary():
+    kk = FakeKarakeep([{**link_bookmark("b1"), "summarizationStatus": "pending"}])
+    tr = FakeTrilium()
+    assert by_id(kk, tr, "b1", wait=True) == "summary pending"
+    assert by_id(kk, tr, "b1", wait=False) == "created"
+
+
+def test_import_by_id_pending_crawl():
+    kk = FakeKarakeep([link_bookmark("b1", crawlStatus="pending")])
+    assert by_id(kk, FakeTrilium(), "b1") == "not ready"
+
+
+# ---- Queue, endpoint, worker ----
+
+def test_jobs_orders_by_due_time():
+    jobs = ks.Jobs()
+    jobs.put("late", delay=0.2)
+    jobs.put("now")
+    assert jobs.next(1) == ("now", 0)
+    assert jobs.next(1) == ("late", 0)
+    assert jobs.next(0.01) is None
+
+
+@pytest.fixture
+def endpoint():
+    import threading
+    jobs = ks.Jobs()
+    server = ks.make_server(ks.Config(webhook_token="s3cret", webhook_bind="127.0.0.1", webhook_port=0), jobs)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    host, port = server.server_address
+    try:
+        yield httpx.Client(base_url=f"http://{host}:{port}"), jobs
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_webhook_endpoint(endpoint):
+    http, jobs = endpoint
+    ok = {"Authorization": "Bearer s3cret"}
+    good = {"bookmarkId": "b1", "operation": "edited"}
+    assert http.post("/webhook", json=good).status_code == 401
+    assert http.post("/webhook", json=good, headers={"Authorization": "Bearer nope"}).status_code == 401
+    assert http.post("/webhook", content=b"not json", headers=ok).status_code == 400
+    assert http.post("/webhook", json={}, headers=ok).status_code == 400
+    assert http.post("/webhook", content=b"x" * 20000, headers=ok).status_code == 413
+    assert http.post("/webhook", json={"bookmarkId": "b1", "operation": "deleted"}, headers=ok).status_code == 202
+    assert jobs.next(0.01) is None
+    assert http.post("/webhook", json=good, headers=ok).status_code == 202
+    assert jobs.next(1) == ("b1", 0)
+    assert http.get("/health").status_code == 200
+    assert http.get("/other").status_code == 404
+
+
+def worker(kk_fake, tr_fake):
+    kk, tr = clients(kk_fake, tr_fake)
+    return kk, tr, ks.Config(**WIKI), ks.Jobs()
+
+
+def test_handle_job_requeues_pending_summary():
+    kk_fake = FakeKarakeep([{**link_bookmark("b1"), "summarizationStatus": "pending"}])
+    tr_fake = FakeTrilium()
+    kk, tr, cfg, jobs = worker(kk_fake, tr_fake)
+    ks.handle_job(kk, tr, cfg, jobs, "b1", 0)
+    assert jobs.next(0.01) is None  # due a minute later
+    (due, _, bid, attempt), = jobs._heap
+    assert (bid, attempt) == ("b1", 1) and due > ks.time.monotonic() + 50
+    ks.handle_job(kk, tr, cfg, jobs, "b1", ks.SUMMARY_RETRIES)
+    assert len(tr_fake.created()) == 1
+
+
+def test_handle_job_survives_trilium_down():
+    kk_fake, tr_fake = FakeKarakeep([link_bookmark("b1")]), FakeTrilium()
+    kk, _, cfg, jobs = worker(kk_fake, tr_fake)
+
+    def down(request):
+        raise httpx.ConnectError("connection refused")
+
+    dead = httpx.Client(base_url="http://trilium/etapi", transport=httpx.MockTransport(down))
+    ks.handle_job(kk, dead, cfg, jobs, "b1", 0)  # logged, not raised
+    _, tr = clients(kk_fake, tr_fake)
+    ks.handle_job(kk, tr, cfg, jobs, "b1", 0)
+    assert len(tr_fake.created()) == 1
+
+
+# ---- Registration ----
+
+def register(kk_fake):
+    kk, _ = clients(kk_fake, FakeTrilium())
+    cfg = ks.Config(karakeep_addr="http://kk", webhook_url=HOOK, webhook_token="s3cret")
+    return ks.register_webhook(kk, cfg)
+
+
+def test_register_creates_webhook():
+    kk = FakeKarakeep([])
+    assert register(kk) == "created"
+    assert ("create", {"url": HOOK, "events": ["edited", "crawled", "ai tagged"], "token": "s3cret"}) in kk.trpc_calls
+
+
+def test_register_updates_existing():
+    kk = FakeKarakeep([])
+    kk.webhooks = [{"id": "w1", "url": HOOK, "events": ["created"], "hasToken": False}]
+    assert register(kk) == "updated"
+    assert ("update", {"webhookId": "w1", "events": ["edited", "crawled", "ai tagged"], "token": "s3cret"}) in kk.trpc_calls
+    assert not any(proc == "create" for proc, _ in kk.trpc_calls)
+
+
+def test_register_failure_is_not_fatal():
+    kk = FakeKarakeep([])
+    kk.trpc_status = 403
+    assert register(kk) == "failed"

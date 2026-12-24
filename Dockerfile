@@ -26,5 +26,8 @@ ENV PATH="/app/.venv/bin:$PATH" \
 # Runs as nobody: the sync needs no files, only the network.
 USER 65534:65534
 
+# The webhook endpoint, when WEBHOOK_URL is set.
+EXPOSE 8090
+
 # All configuration is via environment variables (see README).
 CMD ["python", "karakeep_sync.py"]
