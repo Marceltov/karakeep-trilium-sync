@@ -40,10 +40,10 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
-from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
+from html_sanitizer import sanitize_html
 
 log = logging.getLogger("karakeep_sync")
 
@@ -214,70 +214,6 @@ def _paragraphs(text: str) -> str:
     )
 
 
-_DROP_WITH_CONTENT = {"script", "style"}  # the parser always finds their end, even if unclosed
-# Only the tag: what's inside is fallback content, and an unclosed one mustn't eat the article.
-_DROP_TAG = {"iframe", "object", "noscript", "template", "embed", "link", "meta", "base", "frame"}
-
-
-class _Sanitizer(HTMLParser):
-    """Re-serializes HTML without scripts, styles, frames, on* handlers and javascript: URLs."""
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.out: list[str] = []
-        self.skipping: list[str] = []  # open elements whose content is dropped
-
-    def _tag(self, tag, attrs, close=""):
-        kept = []
-        for name, value in attrs:
-            plain = "".join((value or "").split()).lower()
-            if name.startswith("on") or plain.startswith(("javascript:", "vbscript:")):
-                continue
-            kept.append(f" {name}" if value is None else f' {name}="{html.escape(value)}"')
-        self.out.append(f"<{tag}{''.join(kept)}{close}>")
-
-    def handle_starttag(self, tag, attrs):
-        if self.skipping or tag in _DROP_WITH_CONTENT:
-            if tag in _DROP_WITH_CONTENT:
-                self.skipping.append(tag)
-        elif tag not in _DROP_TAG:
-            self._tag(tag, attrs)
-
-    def handle_startendtag(self, tag, attrs):
-        if not self.skipping and tag not in _DROP_TAG | _DROP_WITH_CONTENT:
-            self._tag(tag, attrs, " /")
-
-    def handle_endtag(self, tag):
-        if self.skipping:
-            if tag == self.skipping[-1]:
-                self.skipping.pop()
-        elif tag not in _DROP_TAG | _DROP_WITH_CONTENT:
-            self.out.append(f"</{tag}>")
-
-    def handle_data(self, data):
-        if self.skipping:
-            return
-        if getattr(self, "cdata_elem", None) not in (None, "script", "style"):
-            # Python 3.14+ reads iframe/noscript/... content as raw text: it is HTML,
-            # and with an unclosed tag it is the rest of the article.
-            self.out.append(sanitize_html(data))
-        else:
-            self.out.append(html.escape(data, quote=False))
-
-
-def sanitize_html(markup: str) -> str:
-    """Karakeep's article HTML, safe to store.
-
-    Trilium stores ETAPI content as given (apps/server/src/etapi/notes.ts ->
-    createNewNote); only its web client sanitizes when rendering, while share
-    pages of old versions, exports and API readers such as trilium-mcp get it raw.
-    """
-    parser = _Sanitizer()
-    parser.feed(markup)
-    parser.close()
-    return "".join(parser.out)
-
-
 def _link(url: str) -> str:
     u = html.escape(url, quote=True)
     return f'<a href="{u}">{html.escape(url)}</a>'
@@ -400,7 +336,7 @@ def create_note(
 ) -> str:
     """Create a text note with its labels; if a label can't be added, delete the note again.
 
-    So no note lacks its #karakeepId (the next run would duplicate it) and no folder
+    So no note lacks its karakeepId label (the next run would duplicate it) and no folder
     lacks its labels (it would be reused as it is).
     """
     resp = tr.post(

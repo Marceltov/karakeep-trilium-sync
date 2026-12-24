@@ -18,7 +18,7 @@ FROM python:3.12-slim-bookworm
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
-COPY karakeep_sync.py ./
+COPY karakeep_sync.py html_sanitizer.py ./
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1

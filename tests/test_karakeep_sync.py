@@ -596,6 +596,7 @@ def test_trilium_down_mid_run_fails_the_run():
     kk, tr = FakeKarakeep([link_bookmark("b1")]), FakeTrilium()
 
     def down_on_create(request):
+        """Trilium answers everything but the note creation, then is gone."""
         if request.url.path.endswith("/create-note"):
             raise httpx.ConnectError("connection refused")
         return tr.handler(request)
