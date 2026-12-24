@@ -463,6 +463,14 @@ def test_jobs_orders_by_due_time():
     assert jobs.next(0.01) is None
 
 
+def test_jobs_drops_a_bookmark_already_queued():
+    jobs = ks.Jobs()
+    for _ in range(3):  # edited, crawled, ai tagged
+        jobs.put("b1")
+    assert jobs.next(1) == ("b1", 0)
+    assert jobs.next(0.01) is None
+
+
 @pytest.fixture
 def endpoint():
     import threading
@@ -492,6 +500,7 @@ def test_webhook_endpoint(endpoint):
     assert jobs.next(1) == ("b1", 0)
     assert http.get("/health").status_code == 200
     assert http.get("/other").status_code == 404
+    assert http.put("/webhook", headers=ok).status_code == 405
     import socket
     with socket.create_connection((http.base_url.host, http.base_url.port)) as raw:
         raw.sendall(b"POST /webhook HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\n"

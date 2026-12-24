@@ -464,7 +464,10 @@ class Jobs:
         self._cond = threading.Condition()
 
     def put(self, bookmark_id: str, attempt: int = 0, delay: float = 0) -> None:
+        """Queue a bookmark, unless it's queued already (one event per change is enough)."""
         with self._cond:
+            if any(job[2] == bookmark_id for job in self._heap):
+                return
             due = time.monotonic() + delay
             heapq.heappush(self._heap, (due, next(self._seq), bookmark_id, attempt))
             self._cond.notify()
@@ -498,6 +501,11 @@ def make_server(cfg: Config, jobs: Jobs) -> ThreadingHTTPServer:
 
         def do_GET(self):
             self._reply(200 if self.path == "/health" else 404)
+
+        def _not_allowed(self):
+            self._reply(405)
+
+        do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _not_allowed
 
         def do_POST(self):
             if self.path != "/webhook":
