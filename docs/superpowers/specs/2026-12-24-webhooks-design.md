@@ -47,13 +47,13 @@ A bookmark tagged in Karakeep should land in Trilium within seconds, not after u
 - Without `WEBHOOK_URL` nothing changes: no endpoint, periodic run as today.
 - `POST /webhook` (stdlib `http.server`, in a thread): checks the bearer token in constant time (401 otherwise), reads `bookmarkId` from the JSON body (400 if missing), puts it on a queue, answers `202` at once. Body size capped (e.g. 16 KB). Every other path or method: 404/405. `GET /health` answers 200 for container health checks.
 - One worker (the main thread) does all imports, from the queue and the periodic run, so two imports of the same bookmark can never race. It waits on the queue with the time left to the next periodic run as timeout.
-- With webhooks on, `SYNC_INTERVAL` defaults to `3600` instead of `900`.
+- With webhooks on, `SYNC_INTERVAL` defaults to `3600` instead of `900`. `SYNC_INTERVAL=0` (run once and exit) together with `WEBHOOK_URL` is a configuration error: the sync refuses to start. (Builder's call: a one-shot run can't serve calls.)
 
 ### Importing one bookmark
 
 - `import_bookmark(id)`: fetch it (`GET /bookmarks/{id}?includeContent=true`); skip unless it has the tag or is in the list, doesn't have the done tag, and isn't already in Trilium (the existing checks); then render and create exactly as `sync_once` does today. `sync_once` and the webhook path share this one function.
 - A bookmark whose crawl is still pending is skipped; its `crawled` event triggers it again.
-- A bookmark whose summarization is `pending` is retried a few times over a few minutes (e.g. every 60 s, 10 times), then imported without a summary.
+- A bookmark from a call whose summarization is `pending` goes back on the queue with a due time (60 s later, at most 10 times), then is imported without a summary. The worker never sleeps on one bookmark: other calls go first. The periodic run doesn't wait: it imports what it finds. (Builder's call: by the time the fallback sees a bookmark its summary has usually long finished, and a wait there would stall the whole run.) With automatic summaries off, Karakeep leaves the status empty, so nothing waits.
 - A failed import from a call (Trilium down) is logged; the periodic run retries it.
 
 ### Registration
@@ -63,7 +63,7 @@ A bookmark tagged in Karakeep should land in Trilium within seconds, not after u
 
 ### Note content
 
-- Header line `Karakeep: <link>` to `<KARAKEEP_API_ADDR>/dashboard/preview/<id>`, for every kind of bookmark.
+- Header line `Karakeep: <link>` to `<KARAKEEP_URL>/dashboard/preview/<id>`, for every kind of bookmark. `KARAKEEP_URL` is a new optional setting, the address people open Karakeep at; it defaults to `KARAKEEP_API_ADDR`, which in Compose is often an internal name no browser reaches. (Builder's call: notes are never updated, so a wrong link stays wrong.)
 - `summary` when present: a block "Summary (Karakeep AI)" below the header.
 - Highlights (`GET /bookmarks/{id}/highlights`) when present: a "Highlights" section with each highlight's text as a quote and its note below, in their order in the text.
 - Nothing else in the note changes.
@@ -72,7 +72,7 @@ A bookmark tagged in Karakeep should land in Trilium within seconds, not after u
 
 - README and `docs/getting-started.md` written for someone who has never seen this homelab: what it does, a Compose example with Trilium and the sync, the three settings for instant imports, how to check it works.
 - `docs/configuration.md`: the new settings. `docs/operations.md`: health check, what happens with missed calls, the internal-API caveat. `docs/what-gets-imported.md`: link back, summary, highlights.
-- Then a docs PR on karakeep-app/karakeep adding the sync to the community projects page.
+- Then a docs PR on karakeep-app/karakeep adding the sync to the community projects page. Not part of this plan: it is drafted after the release and shown to Marcel before it is opened.
 
 ### Homelab (separate repo, after a release)
 
