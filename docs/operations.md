@@ -9,7 +9,7 @@ INFO imported 'How VLANs work' as gpzpCN7pvxb0
 INFO run finished: 1 new note(s)
 ```
 
-`LOG_LEVEL: DEBUG` adds detail. A failed run is logged as `run failed: …` and retried after `SYNC_INTERVAL`; the container keeps running.
+`LOG_LEVEL: DEBUG` adds detail. A failed run is logged as `run failed: …` and tried again a minute later (or after `SYNC_INTERVAL`, if that's shorter); the container keeps running. Right after a restart that's normal while Trilium is still starting.
 
 ## Webhooks
 
