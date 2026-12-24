@@ -492,6 +492,11 @@ def test_webhook_endpoint(endpoint):
     assert jobs.next(1) == ("b1", 0)
     assert http.get("/health").status_code == 200
     assert http.get("/other").status_code == 404
+    import socket
+    with socket.create_connection((http.base_url.host, http.base_url.port)) as raw:
+        raw.sendall(b"POST /webhook HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\n"
+                    b"Content-Length: -1\r\n\r\n")
+        assert raw.recv(64).startswith(b"HTTP/1.0 400")
 
 
 def worker(kk_fake, tr_fake):
@@ -520,6 +525,12 @@ def test_handle_job_survives_trilium_down():
 
     dead = httpx.Client(base_url="http://trilium/etapi", transport=httpx.MockTransport(down))
     ks.handle_job(kk, dead, cfg, jobs, "b1", 0)  # logged, not raised
+
+    def html(request):
+        return httpx.Response(200, text="<html>proxy login</html>")
+
+    proxy = httpx.Client(base_url="http://kk/api/v1", transport=httpx.MockTransport(html))
+    ks.handle_job(proxy, dead, cfg, jobs, "b1", 0)  # not JSON: logged, not raised
     _, tr = clients(kk_fake, tr_fake)
     ks.handle_job(kk, tr, cfg, jobs, "b1", 0)
     assert len(tr_fake.created()) == 1

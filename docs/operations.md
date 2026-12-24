@@ -13,11 +13,11 @@ INFO run finished: 1 new note(s)
 
 ## Webhooks
 
-With `WEBHOOK_URL` set, each call is logged as `webhook for <bookmark id>: <outcome>`: `created`, `skipped` (not tagged, already imported, or deleted), `not ready` (still crawling; its *crawled* call follows) or `summary pending` (Karakeep is still writing the AI summary; the sync asks again every minute, up to ten times, then imports without it).
+With `WEBHOOK_URL` set, each call is logged as `webhook for <bookmark id>: <outcome>`: `created`, `skipped` (not tagged, already imported, or deleted since the call), `not ready` (still crawling; its *crawled* call follows) or `summary pending` (Karakeep is still writing the AI summary; the sync asks again every minute, up to ten times, then imports without it).
 
 `GET /health` on the webhook port answers 200, for a container health check.
 
-A call Karakeep gives up on (it tries three times, five seconds each) is caught by the next periodic run. The registration on startup uses Karakeep's internal tRPC API, which Karakeep may change in a release; if it breaks, the log says so, and a webhook added by hand keeps working.
+Calls for a deleted bookmark are accepted and ignored: its note stays. A call Karakeep gives up on (it tries three times, five seconds each) is caught by the next periodic run. The registration on startup uses Karakeep's internal tRPC API, which Karakeep may change in a release; if it breaks, the log says so, and a webhook added by hand keeps working.
 
 ## Run from cron instead
 
@@ -52,5 +52,6 @@ docker compose pull karakeep-trilium-sync && docker compose up -d karakeep-trili
 | `TRILIUM_PARENT_SEARCH '…' must find one note, found 0` | No note carries that label, or more than one does. |
 | `run failed: … Name or service not known` | The container can't resolve Trilium or Karakeep: check the network, or use public URLs. |
 | A bookmark never imports, with no error | Karakeep is still crawling it, or it already has the done tag. |
-| `could not register the webhook in Karakeep` | The API key may not manage webhooks, or Karakeep is too old. Add the webhook by hand under *Settings → Webhooks*; imports keep working through the periodic run meanwhile. |
+| No `webhook for …` lines after tagging a bookmark | Karakeep refuses the private address: add the sync's host to `CRAWLER_ALLOWED_INTERNAL_HOSTNAMES` on Karakeep. Karakeep's workers log `Refusing to access disallowed IP address`. |
+| `could not register the webhook in Karakeep` | The API key may not manage webhooks, or Karakeep isn't up yet (the sync tries again each run), or Karakeep is too old. Add the webhook by hand under *Settings → Webhooks*; imports keep working through the periodic run meanwhile. |
 | `invalid configuration: WEBHOOK_URL needs WEBHOOK_TOKEN` | Set `WEBHOOK_TOKEN`; the endpoint never runs without one. |

@@ -22,7 +22,7 @@ services:
       TRILIUM_PARENT_NOTE: abc123XYZ   # the note to put bookmarks under
       # optional, for instant imports: Karakeep calls this address
       WEBHOOK_URL: http://karakeep-trilium-sync:8090/webhook
-      WEBHOOK_TOKEN: ${WEBHOOK_TOKEN}
+      WEBHOOK_TOKEN: ${WEBHOOK_TOKEN}   # and allow the host in Karakeep, see Instant imports
 ```
 
 - [Getting started](https://karakeep-trilium-sync.marceltov.de/getting-started/): from API keys to the first imported bookmark

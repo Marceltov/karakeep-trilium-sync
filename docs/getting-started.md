@@ -127,7 +127,7 @@ docker restart karakeep-trilium-sync
 
 ## 7. Instant imports with a webhook
 
-Without this step a bookmark arrives with the next run, up to 15 minutes later. With it, Karakeep calls the sync when you tag a bookmark, and the note appears within seconds.
+Without this section a bookmark arrives with the next run, up to 15 minutes later. With it, Karakeep calls the sync when you tag a bookmark, and the note appears within seconds.
 
 1. **Give the sync an address Karakeep can reach.** In the same Compose project or Docker network as Karakeep, that's the service name; otherwise publish the port and use the host's address. Port 8090 needs no exposure beyond Karakeep.
 
@@ -144,9 +144,11 @@ Without this step a bookmark arrives with the next run, up to 15 minutes later. 
           test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8090/health')"]
     ```
 
-2. **Create the token** and put it in `.env`: `WEBHOOK_TOKEN=` followed by the output of `openssl rand -hex 32`.
+2. **Let Karakeep call a private address.** Karakeep refuses to call private and internal addresses, and webhooks are no exception. On Karakeep's own containers (the web and workers services), add the sync's host name or IP, as it appears in `WEBHOOK_URL`, to `CRAWLER_ALLOWED_INTERNAL_HOSTNAMES` (comma-separated), e.g. `CRAWLER_ALLOWED_INTERNAL_HOSTNAMES: karakeep-trilium-sync`, and restart Karakeep. A public HTTPS address needs nothing here.
 
-3. **Let the sync register itself.** On startup it creates (or updates) its webhook in Karakeep, for the events *edited*, *crawled* and *ai tagged*, and logs `webhook created in Karakeep: …`. That needs an API key allowed to manage webhooks; a key created under *Settings → API Keys* with full access is. If the log says `could not register the webhook`, add it by hand under *Settings → Webhooks* in Karakeep, with the same URL, token and events.
+3. **Create the token** and put it in `.env`: `WEBHOOK_TOKEN=` followed by the output of `openssl rand -hex 32`.
+
+4. **Let the sync register itself.** On startup it creates (or updates) its webhook in Karakeep, for the events *edited*, *crawled* and *ai tagged*, and logs `webhook created in Karakeep: …`. If Karakeep isn't up yet, it tries again with each periodic run. That needs an API key allowed to manage webhooks; a key created under *Settings → API Keys* with full access is. If the log says `could not register the webhook`, add it by hand under *Settings → Webhooks* in Karakeep, with the same URL, token and events.
 
 Then tag a bookmark: the log shows `webhook for <id>: created` a moment after Karakeep finishes crawling. The hourly run stays on and catches anything a call missed, for example while the sync was restarting.
 

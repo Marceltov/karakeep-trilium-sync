@@ -10,7 +10,7 @@ Each bookmark becomes one text note, titled with the bookmark's title (or the pa
 | Text | The text, as paragraphs | `#karakeepId`, `#sourceUrl` if set |
 | PDF or image | The text Karakeep extracted; the file stays in Karakeep | `#karakeepId`, `#sourceUrl` if set, `#fetchedOn`, `#fetchedVia=karakeep` |
 
-Every note starts with a link back to the bookmark in Karakeep. The bookmark's own note, if you wrote one, is quoted below it. Then come Karakeep's AI summary, if the bookmark has one, and your highlights in the order they appear in the text, each with its comment.
+Every note starts with a link back to the bookmark in Karakeep. The bookmark's own note, if you wrote one, is quoted below it, followed by the source link and details from the table. Then come Karakeep's AI summary, if the bookmark has one, and your highlights in the order they appear in the text, each with its comment, and then the content itself.
 
 Karakeep writes summaries only if its `INFERENCE_ENABLE_AUTO_SUMMARIZATION` is on (it's off by default), or when you ask for one on the bookmark. Images in the article stay links to their original URLs; nothing is downloaded into Trilium. Your `TRILIUM_NOTE_LABELS` are added after these labels.
 

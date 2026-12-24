@@ -386,6 +386,8 @@ def import_bookmark(
     if already_imported(tr, parent_id, bookmark["id"]):
         mark_done(kk, bookmark["id"], cfg.done_tag)
         return None
+    if (bookmark.get("content") or {}).get("crawlStatus") == "pending":
+        return None  # retried on the next run
     rendered = render_note(bookmark, fetch_highlights(kk, bookmark["id"]), cfg.karakeep_url)
     if rendered is None:
         return None
@@ -487,6 +489,8 @@ def make_server(cfg: Config, jobs: Jobs) -> ThreadingHTTPServer:
     expected = f"Bearer {cfg.webhook_token}".encode()
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 10  # a silent client can't hold a thread forever
+
         def _reply(self, code: int) -> None:
             self.send_response(code)
             self.send_header("Content-Length", "0")
@@ -504,6 +508,8 @@ def make_server(cfg: Config, jobs: Jobs) -> ThreadingHTTPServer:
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
+                return self._reply(400)
+            if length < 0:
                 return self._reply(400)
             if length > MAX_BODY:
                 self.close_connection = True
@@ -531,8 +537,8 @@ def handle_job(
 ) -> None:
     try:
         outcome = import_by_id(kk, tr, cfg, bookmark_id, attempt < SUMMARY_RETRIES)
-    except (httpx.HTTPError, RuntimeError) as exc:
-        log.error("webhook import of %s failed: %s (the next run retries it)", bookmark_id, exc)
+    except Exception as exc:  # anyone with the token can name a bookmark: never crash on one
+        log.error("webhook import of %s failed: %r (the next run retries it)", bookmark_id, exc)
         return
     if outcome == "summary pending":
         jobs.put(bookmark_id, attempt + 1, SUMMARY_DELAY)
@@ -587,8 +593,10 @@ def main() -> None:
             server = make_server(cfg, jobs)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             log.info("listening for webhooks on %s:%d", cfg.webhook_bind, cfg.webhook_port)
-            register_webhook(kk, cfg)
+        registered = False
         while True:
+            if jobs is not None and not registered:  # Karakeep may still be starting
+                registered = register_webhook(kk, cfg) != "failed"
             try:
                 count = sync_once(kk, tr, cfg)
                 log.info("run finished: %d new note(s)", count)
