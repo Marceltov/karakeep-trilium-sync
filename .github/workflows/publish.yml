@@ -16,12 +16,54 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Named like its coverage partition in Teamscale (project marceltov-karakeep-trilium-sync), whose
+  # pull request vote waits for this job ("Included build jobs").
   test:
+    name: Unit Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - run: uv run pytest -q
+      - run: uv run --with coverage coverage run -m pytest -q
+      # Paths from the repository root (karakeep_sync.py, tests/...), as Teamscale knows them.
+      - run: uv run --with coverage coverage lcov -q -o lcov.info
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unit-coverage
+          path: lcov.info
+          if-no-files-found: error
+          retention-days: 3
+
+  # After the test job, not inside it: Teamscale votes as soon as an upload is processed, and an
+  # upload from inside the job would arrive while the job still runs. Not in "Included build jobs".
+  coverage-upload:
+    name: Coverage Upload
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      # Empty on a fork's pull request: the upload is skipped then, not failed.
+      TEAMSCALE_ACCESS_KEY: ${{ secrets.TEAMSCALE_ACCESS_KEY }}
+    steps:
+      - id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: unit-coverage
+      - name: Upload to Teamscale
+        if: env.TEAMSCALE_ACCESS_KEY != '' && steps.download.outcome == 'success'
+        uses: cqse/teamscale-upload-action@v2.11.2
+        with:
+          server: https://teamscale.marceltov.de/
+          project: marceltov-karakeep-trilium-sync
+          user: ${{ vars.TEAMSCALE_USER }}
+          accesskey: ${{ secrets.TEAMSCALE_ACCESS_KEY }}
+          partition: Unit Tests
+          format: LCOV
+          files: lcov.info
+          # A pull request's coverage belongs to its head commit, not GitHub's merge commit.
+          revision: ${{ github.event.pull_request.head.sha || github.sha }}
+          message: "Unit Tests coverage from ${{ github.workflow }} run ${{ github.run_id }}"
 
   publish:
     needs: test
