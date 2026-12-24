@@ -1,6 +1,6 @@
 # Contributing
 
-The sync is one module, `karakeep_sync.py`, with unit tests that run it against in-memory fakes of the Karakeep and Trilium APIs. No running services are needed.
+The sync is one module, `karakeep_sync.py` (with `html_sanitizer.py`, which cleans the article HTML), with unit tests that run it against in-memory fakes of the Karakeep and Trilium APIs. No running services are needed.
 
 ```bash
 uv run pytest -q                        # unit tests

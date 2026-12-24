@@ -4,7 +4,7 @@ Each bookmark becomes one text note, titled with the bookmark's title (or the pa
 
 | Bookmark | Note content | Labels |
 |---|---|---|
-| Link, crawled | Source link, author, publisher and publish date, then the article as Karakeep extracted it | `#karakeepId`, `#sourceUrl`, `#fetchedOn` (crawl date), `#fetchedVia=karakeep` |
+| Link, crawled | Source link, author, publisher and publish date, then the article as Karakeep extracted it, without scripts, styles, frames, `on…` handlers and `javascript:` links | `#karakeepId`, `#sourceUrl`, `#fetchedOn` (crawl date), `#fetchedVia=karakeep` |
 | Link, crawl failed | Just the source link | `#karakeepId`, `#sourceUrl`, `#fetchedVia=link-only` |
 | Link, still crawling | Nothing yet; retried on the next run | |
 | Text | The text, as paragraphs | `#karakeepId`, `#sourceUrl` if set |

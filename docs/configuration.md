@@ -77,7 +77,7 @@ TRILIUM_NOTE_LABELS: '#unread #importedFrom=karakeep'
 TRILIUM_FOLDER_LABELS: '#iconClass="bx bx-folder" #sorted'
 ```
 
-In folder labels, `{name}` is replaced by the folder's title, e.g. `#year={name}`. Note labels are added after the sync's own labels (see [What gets imported](what-gets-imported.md)). Relations (`~name=…`) aren't supported.
+In folder labels, `{name}` is replaced by the folder's title, e.g. `#year={name}`; a title with spaces (`TRILIUM_FOLDER: "%Y/%m %B"` gives `10 October`) needs no quotes. Note labels are added after the sync's own labels (see [What gets imported](what-gets-imported.md)). Relations (`~name=…`) aren't supported.
 
 ## Examples
 

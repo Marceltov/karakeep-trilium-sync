@@ -1,0 +1,9 @@
+version = 1.0
+root = true
+
+[server]
+url = "https://teamscale.marceltov.de/"
+
+[project]
+id = "marceltov-karakeep-trilium-sync"
+path = "/"
