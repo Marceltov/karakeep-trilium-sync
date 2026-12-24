@@ -98,6 +98,7 @@ class FakeTrilium:
         if with_year:
             self.notes["year1"] = {"title": YEAR, "parent": PARENT, "labels": [("wikiSourceGroup", YEAR)], "content": ""}
         self.counter = 0
+        self.failing_labels = set()  # (name, value) pairs whose POST /attributes fails
 
     def _matches(self, query, labels):
         name, _, value = query.lstrip("#").partition("=")
@@ -113,11 +114,13 @@ class FakeTrilium:
         path = request.url.path.removeprefix("/etapi")
         if path == "/notes":
             under = request.url.params.get("ancestorNoteId")
+            archived_too = request.url.params.get("includeArchivedNotes") == "true"
             hits = [
                 {"noteId": nid, "parentNoteIds": [n["parent"]]}
                 for nid, n in self.notes.items()
                 if self._matches(request.url.params["search"], n["labels"])
                 and (under is None or under in list(self._ancestors(nid))[1:])
+                and (archived_too or ("archived", "") not in n["labels"])
             ]
             return httpx.Response(200, json={"results": hits})
         if request.method == "GET" and path.startswith("/notes/"):
@@ -126,6 +129,9 @@ class FakeTrilium:
                 return httpx.Response(404, json={"message": "not found"})
             children = [c for c, n in self.notes.items() if n["parent"] == nid]
             return httpx.Response(200, json={"noteId": nid, "title": self.notes[nid]["title"], "childNoteIds": children})
+        if request.method == "DELETE" and path.startswith("/notes/"):
+            del self.notes[path.split("/")[2]]
+            return httpx.Response(204)
         body = json.loads(request.content)
         if path == "/create-note":
             self.counter += 1
@@ -133,6 +139,8 @@ class FakeTrilium:
             self.notes[nid] = {"title": body["title"], "parent": body["parentNoteId"], "labels": [], "content": body["content"]}
             return httpx.Response(201, json={"note": {"noteId": nid}})
         if path == "/attributes":
+            if (body["name"], body["value"]) in self.failing_labels:
+                return httpx.Response(500, json={"message": "boom"})
             self.notes[body["noteId"]]["labels"].append((body["name"], body["value"]))
             return httpx.Response(201, json={})
         return httpx.Response(404)
@@ -571,3 +579,98 @@ def test_register_failure_is_not_fatal():
     kk = FakeKarakeep([])
     kk.trpc_status = 403
     assert register(kk) == "failed"
+
+
+# ---- Partial failures ----
+
+def test_one_bad_bookmark_does_not_stop_the_run():
+    bad = link_bookmark("b1")
+    del bad["content"]["url"]  # an odd bookmark: KeyError while rendering
+    kk, tr = FakeKarakeep([bad, link_bookmark("b2")]), FakeTrilium()
+    assert run(kk, tr) == 1
+    assert {n["title"] for n in tr.created().values()} == {"Article b2"}
+    assert kk.attached == [("b2", "wiki-imported")]
+
+
+def test_trilium_down_mid_run_fails_the_run():
+    kk, tr = FakeKarakeep([link_bookmark("b1")]), FakeTrilium()
+
+    def down_on_create(request):
+        if request.url.path.endswith("/create-note"):
+            raise httpx.ConnectError("connection refused")
+        return tr.handler(request)
+
+    kk_client, _ = clients(kk, tr)
+    dead = httpx.Client(base_url="http://trilium/etapi", headers={"Authorization": "etapi-token"},
+                        transport=httpx.MockTransport(down_on_create))
+    with pytest.raises(httpx.ConnectError):
+        ks.sync_once(kk_client, dead, ks.Config(**WIKI))
+
+
+def test_note_whose_karakeep_id_fails_is_deleted_again():
+    kk, tr = FakeKarakeep([link_bookmark("b1"), link_bookmark("b2")]), FakeTrilium()
+    tr.failing_labels = {("karakeepId", "b1")}
+    assert run(kk, tr) == 1
+    assert {n["title"] for n in tr.created().values()} == {"Article b2"}  # no orphan of b1
+    tr.failing_labels = set()
+    assert run(kk, tr) == 1
+    assert ("karakeepId", "b1") in tr.titled("Article b1")["labels"]
+
+
+def test_folder_whose_label_fails_is_deleted_again():
+    kk, tr = FakeKarakeep([link_bookmark("b1")]), FakeTrilium(with_year=False)
+    tr.failing_labels = {("iconClass", "bx bx-folder")}
+    assert run(kk, tr) == 0
+    assert tr.created() == {}
+    tr.failing_labels = set()
+    assert run(kk, tr) == 1
+    assert tr.titled(YEAR)["labels"] == [("wikiSourceGroup", YEAR), ("iconClass", "bx bx-folder")]
+
+
+def test_archived_note_is_not_imported_again():
+    kk, tr = FakeKarakeep([link_bookmark("b1")]), FakeTrilium()
+    run(kk, tr, done_tag="")
+    tr.titled("Article b1")["labels"].append(("archived", ""))
+    assert run(kk, tr, done_tag="") == 0
+    assert len(tr.created()) == 1
+
+
+def test_folder_name_with_spaces_in_a_label():
+    kk, tr = FakeKarakeep([link_bookmark("b1")]), FakeTrilium()
+    month = date.today().strftime("%m %B")
+    run(kk, tr, folder="%Y/%m %B", folder_labels='#month={name} #title="{name}"')
+    assert tr.titled(month)["labels"] == [("month", month), ("title", month)]
+
+
+def test_article_html_is_sanitized():
+    article = (
+        '<p onclick="steal()">Kept <b>bold</b> &amp; <a href=" JavaScript:alert(1)">x</a>'
+        '<a href="https://ok.example/?a=1&amp;b=2">ok</a></p>'
+        "<script>alert(1)</script><style>p{}</style><iframe src=x><p>in frame</p></iframe>"
+        '<img src="a.png" onerror="x()"><br/>'
+    )
+    _, content, _ = ks.render_note(link_bookmark("b1", htmlContent=article))
+    body = content.partition("<hr>")[2]
+    assert body == (
+        '<p>Kept <b>bold</b> &amp; <a>x</a><a href="https://ok.example/?a=1&amp;b=2">ok</a></p>'
+        '<img src="a.png"><br />'
+    )
+
+
+def test_sigterm_stops_the_service_at_once(tmp_path):
+    import os
+    import signal
+    import subprocess
+    import sys
+    env = {**os.environ, "KARAKEEP_API_ADDR": "http://127.0.0.1:9", "KARAKEEP_API_KEY": "k",
+           "TRILIUM_ETAPI_TOKEN": "t", "TRILIUM_SERVER_URL": "http://127.0.0.1:9",
+           "SYNC_INTERVAL": "900"}
+    proc = subprocess.Popen([sys.executable, ks.__file__], env=env, stderr=subprocess.PIPE, text=True)
+    try:
+        for line in proc.stderr:  # the run fails at once; then it waits a minute
+            if "run failed" in line:
+                break
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=5) == 0
+    finally:
+        proc.kill()

@@ -25,6 +25,7 @@ if tagging the bookmark failed. All configuration is environment variables; see
 Config.from_env and the README.
 """
 
+import contextlib
 import heapq
 import hmac
 import html
@@ -33,11 +34,13 @@ import json
 import logging
 import os
 import shlex
+import signal
 import sys
 import threading
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
@@ -121,7 +124,7 @@ class Config:
         if not self.list_name and not self.tag:
             raise ValueError("set KARAKEEP_TAG or KARAKEEP_LIST")
         parse_labels(self.note_labels)
-        parse_labels(self.folder_labels.replace("{name}", "x"))
+        parse_labels(self.folder_labels)
         if self.webhook_url:
             if not self.webhook_token:
                 raise ValueError("WEBHOOK_URL needs WEBHOOK_TOKEN")
@@ -211,6 +214,63 @@ def _paragraphs(text: str) -> str:
     )
 
 
+_DROP_WITH_CONTENT = {"script", "style", "iframe", "object", "noscript", "template"}
+_DROP_TAG = {"embed", "link", "meta", "base"}
+
+
+class _Sanitizer(HTMLParser):
+    """Re-serializes HTML without scripts, styles, frames, on* handlers and javascript: URLs."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out: list[str] = []
+        self.skipping: list[str] = []  # open elements whose content is dropped
+
+    def _tag(self, tag, attrs, close=""):
+        kept = []
+        for name, value in attrs:
+            plain = "".join((value or "").split()).lower()
+            if name.startswith("on") or plain.startswith(("javascript:", "vbscript:")):
+                continue
+            kept.append(f" {name}" if value is None else f' {name}="{html.escape(value)}"')
+        self.out.append(f"<{tag}{''.join(kept)}{close}>")
+
+    def handle_starttag(self, tag, attrs):
+        if self.skipping or tag in _DROP_WITH_CONTENT:
+            if tag in _DROP_WITH_CONTENT:
+                self.skipping.append(tag)
+        elif tag not in _DROP_TAG:
+            self._tag(tag, attrs)
+
+    def handle_startendtag(self, tag, attrs):
+        if not self.skipping and tag not in _DROP_TAG | _DROP_WITH_CONTENT:
+            self._tag(tag, attrs, " /")
+
+    def handle_endtag(self, tag):
+        if self.skipping:
+            if tag == self.skipping[-1]:
+                self.skipping.pop()
+        elif tag not in _DROP_TAG | _DROP_WITH_CONTENT:
+            self.out.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        if not self.skipping:
+            self.out.append(html.escape(data, quote=False))
+
+
+def sanitize_html(markup: str) -> str:
+    """Karakeep's article HTML, safe to store.
+
+    Trilium stores ETAPI content as given (apps/server/src/etapi/notes.ts ->
+    createNewNote); only its web client sanitizes when rendering, while share
+    pages of old versions, exports and API readers such as trilium-mcp get it raw.
+    """
+    parser = _Sanitizer()
+    parser.feed(markup)
+    parser.close()
+    return "".join(parser.out)
+
+
 def _link(url: str) -> str:
     u = html.escape(url, quote=True)
     return f'<a href="{u}">{html.escape(url)}</a>'
@@ -276,7 +336,7 @@ def render_note(
                 ("fetchedOn", _day(content.get("crawledAt"))),
                 ("fetchedVia", "karakeep"),
             ]
-            return title, "".join(header) + "<hr>" + article, labels
+            return title, "".join(header) + "<hr>" + sanitize_html(article), labels
         return title, "".join(header), labels + [("fetchedVia", "link-only")]
 
     if kind == "text":
@@ -328,12 +388,27 @@ def add_label(tr: httpx.Client, note_id: str, name: str, value: str = "") -> Non
     ).raise_for_status()
 
 
-def create_note(tr: httpx.Client, parent_id: str, title: str, content: str) -> str:
+def create_note(
+    tr: httpx.Client, parent_id: str, title: str, content: str, labels=()
+) -> str:
+    """Create a text note with its labels; if a label can't be added, delete the note again.
+
+    So no note lacks its #karakeepId (the next run would duplicate it) and no folder
+    lacks its labels (it would be reused as it is).
+    """
     resp = tr.post(
         "/create-note",
         json={"parentNoteId": parent_id, "title": title, "type": "text", "content": content},
     ).raise_for_status()
-    return resp.json()["note"]["noteId"]
+    note_id = resp.json()["note"]["noteId"]
+    try:
+        for name, value in labels:
+            add_label(tr, note_id, name, value)
+    except Exception:
+        with contextlib.suppress(httpx.HTTPError):  # keep the label's error, not this one
+            tr.delete(f"/notes/{note_id}").raise_for_status()
+        raise
+    return note_id
 
 
 class Folders:
@@ -355,10 +430,11 @@ class Folders:
                 child = self.tr.get(f"/notes/{child_id}").raise_for_status().json()
                 self._cache[(parent_id, child["title"])] = child_id
         if key not in self._cache:
-            note_id = create_note(self.tr, parent_id, title, "")
-            labels = self.cfg.folder_labels.replace("{name}", title)
-            for name, value in parse_labels(labels):
-                add_label(self.tr, note_id, name, value)
+            labels = [  # substituted after parsing, so a title may hold spaces or quotes
+                (name.replace("{name}", title), value.replace("{name}", title))
+                for name, value in parse_labels(self.cfg.folder_labels)
+            ]
+            note_id = create_note(self.tr, parent_id, title, "", labels)
             log.info("created folder %s (%s)", title, note_id)
             self._cache[key] = note_id
         return self._cache[key]
@@ -372,7 +448,11 @@ class Folders:
 
 
 def already_imported(tr: httpx.Client, parent_id: str, bookmark_id: str) -> bool:
-    return bool(search(tr, f'#karakeepId="{bookmark_id}"', ancestorNoteId=parent_id))
+    found = search(
+        tr, f'#karakeepId="{bookmark_id}"', ancestorNoteId=parent_id,
+        includeArchivedNotes="true",  # an archived note is still imported
+    )
+    return bool(found)
 
 
 # ---- One run ----
@@ -393,9 +473,8 @@ def import_bookmark(
     if rendered is None:
         return None
     title, content, labels = rendered
-    note_id = create_note(tr, folders.for_today(), title, content)
-    for name, value in labels + parse_labels(cfg.note_labels):
-        add_label(tr, note_id, name, value)
+    labels += parse_labels(cfg.note_labels)  # #karakeepId first
+    note_id = create_note(tr, folders.for_today(), title, content, labels)
     mark_done(kk, bookmark["id"], cfg.done_tag)
     log.info("imported %r as %s", title, note_id)
     return note_id
@@ -410,9 +489,15 @@ def sync_once(kk: httpx.Client, tr: httpx.Client, cfg: Config) -> int:
         return 0
     parent_id = resolve_parent(tr, cfg)
     folders = Folders(tr, cfg, parent_id)
-    return sum(
-        import_bookmark(kk, tr, cfg, parent_id, folders, b) is not None for b in bookmarks
-    )
+    created = 0
+    for bookmark in bookmarks:
+        try:
+            created += import_bookmark(kk, tr, cfg, parent_id, folders, bookmark) is not None
+        except httpx.TransportError:
+            raise  # Trilium or Karakeep unreachable: every bookmark would fail
+        except Exception as exc:  # one odd bookmark mustn't stop the others
+            log.error("import of %s failed: %r (the next run retries it)", bookmark.get("id"), exc)
+    return created
 
 
 def _wanted(kk: httpx.Client, cfg: Config, bookmark: dict) -> bool:
@@ -585,6 +670,8 @@ def register_webhook(kk: httpx.Client, cfg: Config) -> str:
 
 
 def main() -> None:
+    # as PID 1 in a container SIGTERM is ignored without a handler, so Docker waits, then kills
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(message)s",

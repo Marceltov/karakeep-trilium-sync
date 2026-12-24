@@ -9,7 +9,7 @@ INFO imported 'How VLANs work' as gpzpCN7pvxb0
 INFO run finished: 1 new note(s)
 ```
 
-`LOG_LEVEL: DEBUG` adds detail. A failed run is logged as `run failed: …` and tried again a minute later (or after `SYNC_INTERVAL`, if that's shorter); the container keeps running. Right after a restart that's normal while Trilium is still starting.
+`LOG_LEVEL: DEBUG` adds detail. A failed run is logged as `run failed: …` and tried again a minute later (or after `SYNC_INTERVAL`, if that's shorter); the container keeps running. Right after a restart that's normal while Trilium is still starting. A bookmark that can't be imported on its own (Trilium rejects its note, say) is logged as `import of <bookmark id> failed: …` and tried again on the next run; the run goes on with the other bookmarks. If a label can't be added, the sync deletes the note or folder it just created, so the next run starts clean instead of leaving a note without its `#karakeepId`. Notes you archive in Trilium count as imported: they aren't created again.
 
 ## Webhooks
 
