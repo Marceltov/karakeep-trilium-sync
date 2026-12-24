@@ -674,3 +674,83 @@ def test_sigterm_stops_the_service_at_once():
         assert stopped.value.code == 0
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+# ---- main ----
+
+WIKI_ENV = {
+    "KARAKEEP_API_ADDR": "http://kk", "KARAKEEP_API_KEY": "kk-key", "TRILIUM_ETAPI_TOKEN": "etapi-token",
+    "KARAKEEP_TAG": "wiki", "KARAKEEP_DONE_TAG": "wiki-imported",
+    "TRILIUM_PARENT_SEARCH": "#llmWikiPart=sources", "TRILIUM_FOLDER": "%Y",
+}
+
+
+@pytest.fixture
+def service(monkeypatch):
+    """main() against the fakes: returns (env setter, Karakeep fake, Trilium fake)."""
+    kk_fake, tr_fake = FakeKarakeep([link_bookmark("b1")]), FakeTrilium()
+    kk, tr = clients(kk_fake, tr_fake)
+    monkeypatch.setattr(ks, "karakeep_client", lambda cfg: kk)
+    monkeypatch.setattr(ks, "trilium_client", lambda cfg: tr)
+    monkeypatch.setattr(ks, "stop_on_sigterm", lambda: None)
+
+    def env(**extra):
+        for k, v in {**WIKI_ENV, **extra}.items():
+            monkeypatch.setenv(k, v)
+
+    return env, kk_fake, tr_fake
+
+
+def test_main_runs_once_and_returns(service):
+    env, kk, tr = service
+    env(SYNC_INTERVAL="0")
+    ks.main()
+    assert len(tr.created()) == 1 and ("b1", "wiki-imported") in kk.attached
+
+
+def test_main_run_once_failure_exits_1(service, monkeypatch):
+    env, _, _ = service
+    env(SYNC_INTERVAL="0", TRILIUM_PARENT_SEARCH="#nothing")
+    with pytest.raises(SystemExit) as stopped:
+        ks.main()
+    assert stopped.value.code == 1
+
+
+def test_main_bad_config_exits_2(service, monkeypatch):
+    env, _, _ = service
+    env(WEBHOOK_URL="http://sync/webhook")  # no WEBHOOK_TOKEN
+    with pytest.raises(SystemExit) as stopped:
+        ks.main()
+    assert stopped.value.code == 2
+
+
+def test_main_with_webhooks_registers_and_handles_calls(service, monkeypatch, caplog):
+    env, _, tr = service
+    env(WEBHOOK_URL="http://sync/webhook", WEBHOOK_TOKEN="s3cret")
+
+    class Server:
+        def serve_forever(self):
+            pass
+
+    class Stop(Exception):
+        pass
+
+    registered = []
+    calls = iter([("b1", 0)])
+
+    def next_job(self, timeout):
+        """One call from Karakeep, then the test ends the loop."""
+        try:
+            return next(calls)
+        except StopIteration:
+            raise Stop from None
+
+    monkeypatch.setattr(ks, "make_server", lambda cfg, jobs: Server())
+    monkeypatch.setattr(ks, "register_webhook", lambda kk, cfg: registered.append(cfg.webhook_url) or "created")
+    monkeypatch.setattr(ks.Jobs, "next", next_job)
+    caplog.set_level("INFO", logger="karakeep_sync")
+    with pytest.raises(Stop):
+        ks.main()
+    assert registered == ["http://sync/webhook"]
+    assert len(tr.created()) == 1  # the run imported it; the call finds it done
+    assert "webhook for b1: skipped" in caplog.text
