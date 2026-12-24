@@ -45,6 +45,7 @@ import httpx
 log = logging.getLogger("karakeep_sync")
 
 PAGE_SIZE = 50
+RETRY_AFTER = 60  # seconds before a failed run is tried again, e.g. Trilium still starting
 
 
 # ---- Configuration ----
@@ -605,6 +606,7 @@ def main() -> None:
         while True:
             if jobs is not None and not registered:  # Karakeep may still be starting
                 registered = register_webhook(kk, cfg) != "failed"
+            wait = cfg.interval
             try:
                 count = sync_once(kk, tr, cfg)
                 log.info("run finished: %d new note(s)", count)
@@ -612,11 +614,12 @@ def main() -> None:
                 log.error("run failed: %s", exc)
                 if cfg.interval == 0:
                     sys.exit(1)
+                wait = min(cfg.interval, RETRY_AFTER)
             if cfg.interval == 0:
                 return
-            next_run = time.monotonic() + cfg.interval
+            next_run = time.monotonic() + wait
             if jobs is None:
-                time.sleep(cfg.interval)
+                time.sleep(wait)
                 continue
             # one worker: webhook imports and runs never overlap
             while (left := next_run - time.monotonic()) > 0:
