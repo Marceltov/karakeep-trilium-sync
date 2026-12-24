@@ -329,7 +329,7 @@ def _blocks(markdown: str) -> list[str]:
 # shortcut: matches Reddit's page layout as of 2026-12; breaks when Reddit changes it.
 SITE = r"(?:https://www\.reddit\.com)?"  # newer sharp-search releases make links absolute
 SUBREDDIT = re.compile(rf"\[r/[^\]]+\]\({SITE}/r/[^)]+\)")
-USER = re.compile(rf"\[(?:u/)?([^\]]+)\]\({SITE}/user/[^)]+\)")
+USER = re.compile(rf"\[\s*(?:u/)?([^\]]+?)\]\({SITE}/user/[^)]+\)")
 AGE = re.compile(r"\d+\s*\w+ ago")
 COMMENT_AGE = re.compile(r"(\[\d+\s*\w+ ago\]\([^)]+\))(?:\s+Edited\s.*)?")
 FLAIR = re.compile(r"\[[^\]]*\]\([^)]*\?f=flair_name[^)]*\)")
@@ -341,6 +341,12 @@ NOISE = re.compile(
 )
 # Reddit's bot check, served instead of the post when it suspects a scraper.
 CAPTCHA = re.compile(r"^# Prove your humanity$", re.M)
+# Images that are page furniture, not the post's: avatars and icons, the broken-video placeholder,
+# and a gallery's blurred backdrop (no alt text). A link left without text by dropping them goes too.
+IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)\s]*)\)[ \t]*")
+FURNITURE = re.compile(r"[^\]]*\b(?:avatar|icon)|Media error|", re.I)
+EMPTY_LINK = re.compile(r"\[\s*\]\([^)]*\)")
+PREVIEW = re.compile(r"https://preview\.redd\.it/(?:[^/?)]*-v0-)?([^/?)]+)")
 SORT_MENU = {"Best", "Top", "New", "Controversial", "Old", "Q&A", "Open comment sort options", "View More"}
 
 
@@ -350,6 +356,19 @@ def clean_reddit_markdown(markdown: str) -> str:
     title = next((i for i, b in enumerate(blocks) if b.startswith("# ")), None)
     if title is None:
         return markdown
+    full = set(re.findall(r"https://i\.redd\.it/([^/?)\s]+)", markdown))
+
+    def furniture(m: re.Match) -> bool:
+        preview = PREVIEW.match(m[2])  # a smaller copy of a full-size i.redd.it image on the page
+        return bool(FURNITURE.fullmatch(m[1]) or "redditstatic.com/" in m[2]
+                    or (preview and m[1] != "Video poster" and preview[1] in full))
+
+    def strip(block: str, header: bool) -> str:
+        block = IMAGE.sub(lambda m: "" if header or furniture(m) else m[0], block)
+        return EMPTY_LINK.sub("", block).strip()
+
+    blocks = [kept for i, b in enumerate(blocks) if (kept := strip(b, i < title))]
+    title = next(i for i, b in enumerate(blocks) if b.startswith("# "))
     byline = [f"r/{b[3:b.index(']')]}" for b in blocks[:title] if SUBREDDIT.fullmatch(b)]
     byline += [f"u/{m[1]}" for b in blocks[:title] if (m := USER.fullmatch(b))]
     byline += [b for b in blocks[:title] if AGE.fullmatch(b)]
@@ -670,7 +689,10 @@ def _read(resp: httpx.Response, limit: int, kind: str) -> tuple[bytes, str]:
 
 
 def _title(url: str, mime: str, fallback: str) -> str:
-    name = unquote(urlsplit(url).path.rsplit("/", 1)[-1])[-100:] or fallback
+    segments = unquote(urlsplit(url).path).split("/")
+    if VIDEO_STREAM.search(segments[-1]):  # a playlist's name says nothing; its folder may
+        segments.pop()
+    name = segments[-1][-100:] or fallback
     ext = mimetypes.guess_extension(mime) or ""
     return name if "." in name or not ext else name + ext
 
@@ -729,7 +751,7 @@ class Media:
 
     def _video(self, url: str) -> tuple[bytes, str]:
         parts = urlsplit(url)
-        if parts.hostname == "v.redd.it":
+        if parts.hostname == "v.redd.it" and not VIDEO_STREAM.search(parts.path):
             # shortcut: Reddit's playlist path as of 2026-12, the one yt-dlp falls back to too.
             url = f"https://v.redd.it/{parts.path.strip('/').split('/')[0]}/DASHPlaylist.mpd"
         check_url(url)

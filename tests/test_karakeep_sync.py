@@ -39,6 +39,7 @@ class FakeKarakeep:
         self.tags = [{"id": f"t-{n}", "name": n} for n in tags]
         self.lists = [{"id": f"l-{n}", "name": n} for n in lists]
         self.attached = []
+        self.assets = {}  # asset id -> bytes
 
     def _page(self, request):
         if request.url.params.get("cursor") == "p2":
@@ -57,6 +58,8 @@ class FakeKarakeep:
             return httpx.Response(200, json={"lists": self.lists})
         if path in ("/tags/t-wiki/bookmarks", "/lists/l-reading/bookmarks"):
             return self._page(request)
+        if path.startswith("/assets/") and path[8:] in self.assets:
+            return httpx.Response(200, headers={"content-type": "video/mp4"}, content=self.assets[path[8:]])
         if request.method == "POST" and path.endswith("/tags"):
             bid = path.split("/")[2]
             self.attached.append((bid, json.loads(request.content)["tags"][0]["tagName"]))
@@ -73,6 +76,8 @@ class FakeTrilium:
         if with_year:
             self.notes["year1"] = {"title": YEAR, "parent": PARENT, "labels": [("wikiSourceGroup", YEAR)], "content": ""}
         self.counter = 0
+        self.attachments = {}  # attachmentId -> {"ownerId", "role", "mime", "title", "content"}
+        self.fail_attachments = False
 
     def _matches(self, query, labels):
         name, _, value = query.lstrip("#").partition("=")
@@ -101,7 +106,23 @@ class FakeTrilium:
                 return httpx.Response(404, json={"message": "not found"})
             children = [c for c, n in self.notes.items() if n["parent"] == nid]
             return httpx.Response(200, json={"noteId": nid, "title": self.notes[nid]["title"], "childNoteIds": children})
+        if request.method == "PUT" and path.endswith("/content"):
+            kind, eid = path.split("/")[1:3]
+            if kind == "attachments":
+                assert request.headers["content-type"] == "application/octet-stream"
+                self.attachments[eid]["content"] = request.content
+            else:
+                assert request.headers["content-type"] == "text/plain"
+                self.notes[eid]["content"] = request.content.decode()
+            return httpx.Response(204)
         body = json.loads(request.content)
+        if path == "/attachments":
+            if self.fail_attachments:
+                return httpx.Response(500, json={"message": "disk full"})
+            assert body["ownerId"] in self.notes
+            aid = f"att{len(self.attachments) + 1}"
+            self.attachments[aid] = body
+            return httpx.Response(201, json={"attachmentId": aid, **body})
         if path == "/create-note":
             self.counter += 1
             nid = f"new{self.counter}"
@@ -125,14 +146,16 @@ WIKI = dict(
 )
 
 
-def run(kk_fake, tr_fake, **overrides):
+def run(kk_fake, tr_fake, web=None, **overrides):
+    """One sync; with web (a handler for the sites' media), images and videos are stored too."""
     cfg = ks.Config(**{**WIKI, **overrides})
     cfg.validate()
     kk = httpx.Client(base_url="http://kk/api/v1", headers={"Authorization": "Bearer kk-key"},
                       transport=httpx.MockTransport(kk_fake.handler))
     tr = httpx.Client(base_url="http://trilium/etapi", headers={"Authorization": "etapi-token"},
                       transport=httpx.MockTransport(tr_fake.handler))
-    return ks.sync_once(kk, tr, cfg)
+    media = web and ks.Media(tr, kk, cfg.max_video_mb, httpx.MockTransport(web))
+    return ks.sync_once(kk, tr, cfg, media=media)
 
 
 def test_imports_link_bookmarks_across_pages_into_year_folder():
@@ -263,6 +286,7 @@ def test_config_from_env(monkeypatch):
         "KARAKEEP_API_ADDR": "https://kk.example/", "KARAKEEP_API_KEY": "k",
         "TRILIUM_ETAPI_TOKEN": "t", "TRILIUM_SERVER_URL": "http://tr:8080",
         "TRILIUM_FOLDER": "/%Y/", "SHARP_SEARCH_URL": "http://sharp-search:8080/mcp", "SYNC_INTERVAL": "0",
+        "MAX_VIDEO_MB": "20",
     }.items():
         monkeypatch.setenv(k, v)
     cfg = ks.Config.from_env()
@@ -270,6 +294,7 @@ def test_config_from_env(monkeypatch):
     assert cfg.etapi_url == "http://tr:8080/etapi"
     assert (cfg.tag, cfg.done_tag, cfg.parent_note) == ("trilium", "trilium-imported", "root")
     assert cfg.folder == "%Y" and cfg.sharp_search_url == "http://sharp-search:8080/mcp" and cfg.interval == 0
+    assert cfg.max_video_mb == 20
 
 
 @pytest.mark.parametrize("env", [
@@ -485,3 +510,212 @@ def test_pages_are_fetched_with_a_pause_between_them(monkeypatch):
     client.fetch(POST_URL)
     client.fetch(POST_URL)
     assert len(slept) == 1 and ks.PAUSE - 1 < slept[0] <= ks.PAUSE
+
+
+# ---- Media ----
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"x" * 100
+
+
+@pytest.fixture
+def dns(monkeypatch):
+    """Hosts ending in .internal resolve to the homelab, everything else to the internet."""
+    looked_up = []
+
+    def resolve(host):
+        looked_up.append(host)
+        return {"10.0.0.5"} if host.endswith(".internal") else {"127.0.0.1"} if host == "localhost" else {"93.184.215.14"}
+
+    monkeypatch.setattr(ks, "resolve", resolve)
+    return looked_up
+
+
+class FakeWeb:
+    """The sites a page's media live on: url -> (content type, body) or a redirect target."""
+
+    def __init__(self, pages):
+        self.pages, self.requests = pages, []
+
+    def handler(self, request):
+        url = str(request.url)
+        self.requests.append(url)
+        page = self.pages.get(url)
+        if page is None:
+            return httpx.Response(404)
+        if isinstance(page, str):
+            return httpx.Response(302, headers={"location": page})
+        return httpx.Response(200, headers={"content-type": page[0]}, content=page[1])
+
+
+def attachment_src(tr, title):
+    aid = next(a for a, att in tr.attachments.items() if att["title"] == title)
+    return aid, f'src="api/attachments/{aid}/image/{title}"'
+
+
+def test_images_and_videos_of_a_page_become_attachments(dns):
+    page = (
+        '<p><img src="https://img.example/a%20b.png" srcset="https://img.example/a-2x.png 2x" alt="A"></p>'
+        '<p><img src="/rel/c.jpg"><img src="https://img.example/a%20b.png"></p>'
+        '<p><a href="https://cdn.example/clip.mp4">the clip</a></p>'
+        '<video poster="https://img.example/poster.jpg" controls><source src="https://cdn.example/v.webm"></video>'
+    )
+    web = FakeWeb({
+        "https://img.example/a%20b.png": ("image/png", PNG),
+        "https://example.com/rel/c.jpg": ("image/jpeg", b"jpeg"),
+        "https://img.example/poster.jpg": ("image/jpeg", b"poster"),
+        "https://cdn.example/clip.mp4": ("video/mp4", b"mp4"),
+        "https://cdn.example/v.webm": ("video/webm", b"webm"),
+    })
+    kk, tr = FakeKarakeep([link_bookmark("b1", htmlContent=page)]), FakeTrilium()
+    run(kk, tr, web.handler)
+    note_id, note = next(iter(tr.created().items()))
+    content = note["content"]
+    assert {a["title"]: (a["role"], a["mime"], a["content"]) for a in tr.attachments.values()} == {
+        "a b.png": ("image", "image/png", PNG), "c.jpg": ("image", "image/jpeg", b"jpeg"),
+        "poster.jpg": ("image", "image/jpeg", b"poster"),
+        "clip.mp4": ("file", "video/mp4", b"mp4"), "v.webm": ("file", "video/webm", b"webm"),
+    }
+    assert web.requests.count("https://img.example/a%20b.png") == 1  # a repeated picture is stored once
+    aid, src = attachment_src(tr, "a b.png")
+    assert src.replace("a b", "a%20b") in content and content.count(aid) == 2 and "srcset" not in content
+    assert "img.example" not in content and attachment_src(tr, "c.jpg")[1] in content
+    clip = next(a for a, att in tr.attachments.items() if att["title"] == "clip.mp4")
+    assert (f'<a href="https://cdn.example/clip.mp4">the clip</a> <a class="reference-link" '
+            f'href="#root/{note_id}?viewMode=attachments&amp;attachmentId={clip}">clip.mp4</a>') in content
+    assert "<video" not in content and '<a href="https://cdn.example/v.webm">Video</a> <a class="reference-link"' in content
+
+
+def test_media_from_private_hosts_is_never_fetched(dns):
+    page = (
+        '<img src="http://nas.internal/secret.png"><img src="http://localhost:8080/x.png">'
+        '<img src="https://img.example/redirect.png"><img src="file:///etc/passwd">'
+        '<a href="http://nas.internal/movie.mp4">movie</a>'
+    )
+    web = FakeWeb({"https://img.example/redirect.png": "http://nas.internal/inner.png"})
+    kk, tr = FakeKarakeep([link_bookmark("b1", htmlContent=page)]), FakeTrilium()
+    run(kk, tr, web.handler)
+    assert web.requests == ["https://img.example/redirect.png"]  # and not the hop it redirects to
+    assert not tr.attachments
+    assert tr.titled("Article b1")["content"].endswith(page)
+
+
+@pytest.mark.parametrize("response", [
+    ("image/png", b"x" * (ks.MAX_IMAGE_BYTES + 1)),
+    ("text/html", b"<html>"),
+    ("image/svg+xml", b"<svg onload=alert(1)>"),
+])
+def test_oversized_or_wrong_media_stays_a_link(dns, response):
+    page = '<img src="https://img.example/big.png">'
+    kk, tr = FakeKarakeep([link_bookmark("b1", htmlContent=page)]), FakeTrilium()
+    run(kk, tr, FakeWeb({"https://img.example/big.png": response}).handler)
+    assert not tr.attachments and tr.titled("Article b1")["content"].endswith(page)
+
+
+def test_size_cap_does_not_trust_content_length(dns):
+    def lying(request):
+        return httpx.Response(200, headers={"content-type": "image/png", "content-length": "10"},
+                              content=iter([b"x" * 2**20] * 11))
+    page = '<img src="https://img.example/big.png">'
+    kk, tr = FakeKarakeep([link_bookmark("b1", htmlContent=page)]), FakeTrilium()
+    run(kk, tr, lying)
+    assert not tr.attachments
+
+
+def test_failing_media_never_fails_the_import(dns):
+    page = '<img src="https://img.example/a.png">'
+    kk, tr = FakeKarakeep([link_bookmark("b1", htmlContent=page)]), FakeTrilium()
+    tr.fail_attachments = True
+    assert run(kk, tr, FakeWeb({"https://img.example/a.png": ("image/png", PNG)}).handler) == 1
+    assert tr.titled("Article b1")["content"].endswith(page) and kk.attached == [("b1", "wiki-imported")]
+
+
+def test_karakeep_video_asset_is_stored_within_the_limit(dns):
+    bm = link_bookmark("b1", url="https://youtube.com/watch?v=x")
+    bm["assets"] = [{"id": "v1", "assetType": "video", "fileName": "talk.mp4", "size": 3},
+                    {"id": "v2", "assetType": "video", "size": 30 * 2**20},
+                    {"id": "s1", "assetType": "screenshot"}]
+    kk, tr = FakeKarakeep([bm]), FakeTrilium()
+    kk.assets = {"v1": b"vid", "v2": b"big"}
+    run(kk, tr, FakeWeb({}).handler, max_video_mb=20)
+    assert [(a["title"], a["content"]) for a in tr.attachments.values()] == [("talk.mp4", b"vid")]
+    content = tr.titled("Article b1")["content"]
+    assert "<p>Video, saved by Karakeep: <a class=\"reference-link\"" in content.split("<hr>")[0]
+
+
+def test_no_videos_with_max_video_mb_zero(dns):
+    page = '<a href="https://cdn.example/clip.mp4">clip</a>'
+    kk, tr = FakeKarakeep([link_bookmark("b1", htmlContent=page)]), FakeTrilium()
+    web = FakeWeb({"https://cdn.example/clip.mp4": ("video/mp4", b"mp4")})
+    run(kk, tr, web.handler, max_video_mb=0)
+    assert not web.requests and not tr.attachments
+
+
+def test_reddit_images_and_video_from_sharp_search(dns, monkeypatch):
+    """sharp-search's contract: images as ![alt](url), a video as [Video](url) after its poster."""
+    md = (f"# A post\n{POST_URL}\n\n# A post\n\nLook:\n\n![a cat](https://preview.redd.it/cat.jpg?width=640&s=abc)\n\n"
+          "![Video poster](https://external-preview.redd.it/poster.png)\n[Video](https://v.redd.it/abc123/HLSPlaylist.m3u8?a=1)\n\n"
+          "[Clip](https://v.redd.it/def456)")
+    calls = []
+
+    def yt_dlp(cmd, **kwargs):
+        calls.append(cmd)
+        out = cmd[cmd.index("-o") + 1]
+        with open(out.replace("%(ext)s", "mp4"), "wb") as f:
+            f.write(b"merged")
+        return ks.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(ks.subprocess, "run", yt_dlp)
+    web = FakeWeb({
+        "https://preview.redd.it/cat.jpg?width=640&s=abc": ("image/jpeg", b"cat"),
+        "https://external-preview.redd.it/poster.png": ("image/png", PNG),
+    })
+    bm = reddit_bookmark()
+    _, content, _ = ks.render_note(bm, FakeSharpSearch({0: wrapped(md)}).client())
+    tr = FakeTrilium()
+    tr.notes["n1"] = {"title": "A post", "parent": PARENT, "labels": [], "content": content}
+    trc = httpx.Client(base_url="http://trilium/etapi", headers={"Authorization": "etapi-token"},
+                       transport=httpx.MockTransport(tr.handler))
+    stored = ks.Media(trc, None, 50, httpx.MockTransport(web.handler)).store("n1", content, bm)
+    assert "redd.it/cat.jpg" not in stored and 'alt="a cat"' in stored
+    assert attachment_src(tr, "cat.jpg")[1] in stored and attachment_src(tr, "poster.png")[1] in stored
+    assert '<a href="https://v.redd.it/abc123/HLSPlaylist.m3u8?a=1">Video</a> <a class="reference-link"' in stored
+    assert '<a href="https://v.redd.it/def456">Clip</a> <a class="reference-link"' in stored
+    videos = [(a["title"], a["role"], a["mime"], a["content"]) for a in tr.attachments.values() if a["role"] == "file"]
+    assert videos == [("abc123.mp4", "file", "video/mp4", b"merged"), ("def456.mp4", "file", "video/mp4", b"merged")]
+    # The playlist sharp-search gives is used as is; a bare v.redd.it link gets Reddit's DASH playlist.
+    assert [cmd[-1] for cmd in calls] == ["https://v.redd.it/abc123/HLSPlaylist.m3u8?a=1",
+                                          "https://v.redd.it/def456/DASHPlaylist.mpd"]
+    assert calls[0][calls[0].index("--max-filesize") + 1] == str(50 * 2**20)
+    assert "v.redd.it" in dns
+
+
+@pytest.mark.parametrize("addresses", [
+    {"127.0.0.1"}, {"::1"}, {"10.1.2.3"}, {"192.168.1.1"}, {"169.254.169.254"}, {"100.64.0.1"},
+    {"fe80::1"}, {"fd00::1"}, {"::ffff:192.168.1.1"}, {"0.0.0.0"}, {"93.184.215.14", "10.0.0.1"},
+])
+def test_check_url_refuses_non_global_addresses(monkeypatch, addresses):
+    monkeypatch.setattr(ks, "resolve", lambda host: addresses)
+    with pytest.raises(ks.MediaError):
+        ks.check_url("https://img.example/a.png")
+
+
+def test_check_url_allows_public_http_only(monkeypatch):
+    monkeypatch.setattr(ks, "resolve", lambda host: {"93.184.215.14", "2606:2800:21f:cb07:6820:80da:af6b:8b2c"})
+    ks.check_url("http://img.example/a.png")
+    for url in ("ftp://img.example/a.png", "data:image/png;base64,AA==", "javascript:alert(1)", "https:///x"):
+        with pytest.raises(ks.MediaError):
+            ks.check_url(url)
+
+
+def test_reddit_page_media_keeps_only_the_posts_own():
+    page = (Path(__file__).parent / "fixtures" / "reddit-media.md").read_text()
+    _, content, _ = ks.render_note(reddit_bookmark(), FakeSharpSearch({0: page}).client())
+    assert "<p>r/selfhosted · u/poster · 2d ago</p>" in content
+    assert '<img src="https://i.redd.it/rack123.jpeg" alt="r/selfhosted - My rack" />' in content
+    assert ('<p><img src="https://external-preview.redd.it/tour.png?format=pjpg&amp;s=def" alt="Video poster" />\n'
+            '<a href="https://v.redd.it/tour42/HLSPlaylist.m3u8?a=1&amp;f=sd">Video</a></p>') in content
+    assert content.count("<img") == 2
+    for author in ("jiggygent", "Kiulg"):
+        assert f'<strong><a href="https://www.reddit.com/user/{author}/">{author}</a></strong> · ' in content
+    for noise in ("avatar", "icon", "https://preview.redd.it", "blur", "Media error", "gta6", "Order Now"):
+        assert noise not in content, noise

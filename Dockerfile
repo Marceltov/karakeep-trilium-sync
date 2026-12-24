@@ -16,6 +16,11 @@ RUN uv sync --frozen --no-dev
 
 FROM python:3.12-slim-bookworm
 
+# ffmpeg lets yt-dlp join a streamed video's separate video and audio into one file.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 COPY karakeep_sync.py ./
