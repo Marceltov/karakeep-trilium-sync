@@ -38,7 +38,7 @@ karakeep-trilium-sync:
 - **Goes where you want it.** Pick the parent note by ID or by a label search, sort notes into dated folders like `2026/10`, and add your own labels to every note.
 - **Never imports twice.** Each note carries a `#karakeepId` label, so a bookmark is imported once even if a run fails halfway.
 - **Reddit works.** Karakeep crawls Reddit posts with their top comments, and the sync imports them like any link. See [Reddit](reddit.md).
-- **Talks to the APIs only.** It polls Karakeep's REST API and writes through Trilium's ETAPI, so the three can run on different hosts. It needs no OAuth and no public endpoint, and fetches nothing itself.
+- **Talks to the APIs only.** It reads Karakeep's REST API and writes through Trilium's ETAPI, so the three can run on different hosts. It needs no OAuth and no public endpoint, and fetches nothing itself; the optional webhook only has to be reachable from Karakeep.
 
 ```mermaid
 ---

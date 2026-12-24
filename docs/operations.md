@@ -11,6 +11,14 @@ INFO run finished: 1 new note(s)
 
 `LOG_LEVEL: DEBUG` adds detail. A failed run is logged as `run failed: …` and retried after `SYNC_INTERVAL`; the container keeps running.
 
+## Webhooks
+
+With `WEBHOOK_URL` set, each call is logged as `webhook for <bookmark id>: <outcome>`: `created`, `skipped` (not tagged, already imported, or deleted), `not ready` (still crawling; its *crawled* call follows) or `summary pending` (Karakeep is still writing the AI summary; the sync asks again every minute, up to ten times, then imports without it).
+
+`GET /health` on the webhook port answers 200, for a container health check.
+
+A call Karakeep gives up on (it tries three times, five seconds each) is caught by the next periodic run. The registration on startup uses Karakeep's internal tRPC API, which Karakeep may change in a release; if it breaks, the log says so, and a webhook added by hand keeps working.
+
 ## Run from cron instead
 
 With `SYNC_INTERVAL: "0"` the container runs once and exits, with a non-zero exit code if the run failed. Drop `restart: unless-stopped` and start it from cron or a systemd timer:
@@ -29,7 +37,7 @@ docker compose pull karakeep-trilium-sync && docker compose up -d karakeep-trili
 
 ## Security
 
-- The image runs as an unprivileged user, needs no volumes and opens no ports.
+- The image runs as an unprivileged user and needs no volumes. It opens no port unless `WEBHOOK_URL` is set; then port 8090 accepts only calls carrying `WEBHOOK_TOKEN`, and a call only makes the sync look the bookmark up in Karakeep: it imports nothing the sync wouldn't import on its own.
 - The Karakeep API key acts as your Karakeep user, and the ETAPI token has full access to Trilium. Keep both in a gitignored `.env`.
 
 ## Troubleshooting
@@ -44,3 +52,5 @@ docker compose pull karakeep-trilium-sync && docker compose up -d karakeep-trili
 | `TRILIUM_PARENT_SEARCH '…' must find one note, found 0` | No note carries that label, or more than one does. |
 | `run failed: … Name or service not known` | The container can't resolve Trilium or Karakeep: check the network, or use public URLs. |
 | A bookmark never imports, with no error | Karakeep is still crawling it, or it already has the done tag. |
+| `could not register the webhook in Karakeep` | The API key may not manage webhooks, or Karakeep is too old. Add the webhook by hand under *Settings → Webhooks*; imports keep working through the periodic run meanwhile. |
+| `invalid configuration: WEBHOOK_URL needs WEBHOOK_TOKEN` | Set `WEBHOOK_TOKEN`; the endpoint never runs without one. |

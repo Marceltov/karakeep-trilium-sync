@@ -9,6 +9,7 @@ All configuration is environment variables. Only the addresses and credentials o
 | Variable | Default | Meaning |
 |---|---|---|
 | `KARAKEEP_API_ADDR` | required | Karakeep base URL, without `/api/v1` |
+| `KARAKEEP_URL` | `KARAKEEP_API_ADDR` | The address you open Karakeep at in the browser, for the link back in each note. Set it when the sync reaches Karakeep by an internal name such as `http://karakeep:3000` |
 | `KARAKEEP_API_KEY` | required | Karakeep API key, from *Settings → API Keys* |
 | `KARAKEEP_TAG` | `trilium` | Import bookmarks with this tag |
 | `KARAKEEP_LIST` | | Import the bookmarks in this list instead of a tag |
@@ -30,8 +31,19 @@ All configuration is environment variables. Only the addresses and credentials o
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SYNC_INTERVAL` | `900` | Seconds between runs; `0` runs once and exits (non-zero on failure), for cron |
+| `SYNC_INTERVAL` | `900`, or `3600` with `WEBHOOK_URL` | Seconds between runs; `0` runs once and exits (non-zero on failure), for cron. With webhooks the run is only the fallback for calls Karakeep missed |
 | `LOG_LEVEL` | `INFO` | Python log level, e.g. `DEBUG` |
+
+### Webhooks
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WEBHOOK_URL` | | The URL Karakeep calls, e.g. `http://karakeep-trilium-sync:8090/webhook`. Set, it turns on the endpoint and registers the webhook in Karakeep on startup. See [Instant imports](getting-started.md#7-instant-imports-with-a-webhook) |
+| `WEBHOOK_TOKEN` | required with `WEBHOOK_URL` | Shared secret Karakeep sends as a bearer token, at most 100 characters, e.g. from `openssl rand -hex 32` |
+| `WEBHOOK_PORT` | `8090` | Port the endpoint listens on inside the container |
+| `WEBHOOK_BIND` | `0.0.0.0` | Address the endpoint listens on |
+
+`SYNC_INTERVAL: "0"` together with `WEBHOOK_URL` is rejected: a run-once container can't wait for calls.
 
 An invalid setting, such as a missing key or a malformed label, stops the container at startup with `invalid configuration: …` and exit code 2.
 

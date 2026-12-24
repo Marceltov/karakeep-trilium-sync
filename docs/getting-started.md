@@ -125,6 +125,31 @@ To skip the wait, restart the container: it runs once at startup.
 docker restart karakeep-trilium-sync
 ```
 
+## 7. Instant imports with a webhook
+
+Without this step a bookmark arrives with the next run, up to 15 minutes later. With it, Karakeep calls the sync when you tag a bookmark, and the note appears within seconds.
+
+1. **Give the sync an address Karakeep can reach.** In the same Compose project or Docker network as Karakeep, that's the service name; otherwise publish the port and use the host's address. Port 8090 needs no exposure beyond Karakeep.
+
+    ```yaml
+      karakeep-trilium-sync:
+        # ... as above ...
+        environment:
+          # ... as above ...
+          WEBHOOK_URL: http://karakeep-trilium-sync:8090/webhook
+          WEBHOOK_TOKEN: ${WEBHOOK_TOKEN}
+          KARAKEEP_URL: https://karakeep.example.com   # if KARAKEEP_API_ADDR is an internal name
+        ports: ["8090:8090"]   # only if Karakeep runs on another host
+        healthcheck:
+          test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8090/health')"]
+    ```
+
+2. **Create the token** and put it in `.env`: `WEBHOOK_TOKEN=` followed by the output of `openssl rand -hex 32`.
+
+3. **Let the sync register itself.** On startup it creates (or updates) its webhook in Karakeep, for the events *edited*, *crawled* and *ai tagged*, and logs `webhook created in Karakeep: …`. That needs an API key allowed to manage webhooks; a key created under *Settings → API Keys* with full access is. If the log says `could not register the webhook`, add it by hand under *Settings → Webhooks* in Karakeep, with the same URL, token and events.
+
+Then tag a bookmark: the log shows `webhook for <id>: created` a moment after Karakeep finishes crawling. The hourly run stays on and catches anything a call missed, for example while the sync was restarting.
+
 ## Next steps
 
 - How Reddit posts are imported: [Reddit](reddit.md).
