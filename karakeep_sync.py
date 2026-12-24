@@ -34,14 +34,12 @@ import re
 import shlex
 import socket
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import httpx
-import yt_dlp
 from markdown_it import MarkdownIt
 
 log = logging.getLogger("karakeep_sync")
@@ -618,11 +616,8 @@ MAX_IMAGE_BYTES = 10 * 2**20
 # Sites such as Wikimedia refuse clients that don't say who they are.
 USER_AGENT = "karakeep-trilium-sync/1.0 (+https://github.com/Marceltov/karakeep-trilium-sync)"
 MAX_REDIRECTS = 5
-VIDEO_FILE = re.compile(r"\.(?:mp4|webm|mov)$", re.I)
-VIDEO_STREAM = re.compile(r"\.(?:m3u8|mpd)$", re.I)
 VIDEO_TAG = re.compile(r"<video\b([^>]*)>(.*?)</video>", re.I | re.S)
 SOURCE_TAG = re.compile(r"<source\b[^>]*>", re.I)
-LINK_TAG = re.compile(r"<a\b([^>]*)>.*?</a>", re.I | re.S)
 IMG_TAG = re.compile(r"<img\b[^>]*>", re.I)
 
 
@@ -630,7 +625,7 @@ def _attr_re(name: str) -> re.Pattern:
     return re.compile(rf"""(\s{name}\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""", re.I)
 
 
-SRC, HREF, POSTER, SRCSET = _attr_re("src"), _attr_re("href"), _attr_re("poster"), _attr_re("(?:srcset|sizes)")
+SRC, POSTER, SRCSET = _attr_re("src"), _attr_re("poster"), _attr_re("(?:srcset|sizes)")
 
 
 def _attr(pattern: re.Pattern, tag: str) -> str | None:
@@ -690,10 +685,7 @@ def _read(resp: httpx.Response, limit: int, kind: str) -> tuple[bytes, str]:
 
 
 def _title(url: str, mime: str, fallback: str) -> str:
-    segments = unquote(urlsplit(url).path).split("/")
-    if VIDEO_STREAM.search(segments[-1]):  # a playlist's name says nothing; its folder may
-        segments.pop()
-    name = segments[-1][-100:] or fallback
+    name = unquote(urlsplit(url).path).rsplit("/", 1)[-1][-100:] or fallback
     ext = mimetypes.guess_extension(mime) or ""
     return name if "." in name or not ext else name + ext
 
@@ -701,9 +693,10 @@ def _title(url: str, mime: str, fallback: str) -> str:
 class Media:
     """Copies a new note's images and videos into attachments of the note.
 
-    Images become image attachments the note shows; videos up to MAX_VIDEO_MB
-    become file attachments, linked next to where the page had them. Whatever
-    can't be stored stays a link to the original site.
+    Images become image attachments the note shows. A video Karakeep downloaded
+    for the bookmark (its CRAWLER_VIDEO_DOWNLOAD), up to MAX_VIDEO_MB, becomes a
+    file attachment linked from the note; the sync downloads no videos itself.
+    Whatever can't be stored stays a link to the original site.
     """
 
     def __init__(self, tr: httpx.Client, kk: httpx.Client | None, max_video_mb: int,
@@ -721,54 +714,12 @@ class Media:
                     headers={"Content-Type": "application/octet-stream"}).raise_for_status()
         return att["attachmentId"]
 
-    def _yt_dlp(self, url: str) -> tuple[bytes, str]:
-        """A stream (HLS, DASH) as one file, with yt-dlp and ffmpeg.
-
-        yt-dlp's max_filesize doesn't stop a stream's fragments, so a progress hook enforces the cap.
-        shortcut: yt-dlp fetches the manifest's segment URLs itself, unchecked; only the
-        URL it is given passed check_url.
-        """
-        def cap(progress: dict) -> None:
-            if (progress.get("downloaded_bytes") or 0) > self.video_limit:
-                raise MediaError(f"is over {self.video_limit // 2**20} MB")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            options = {
-                "quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
-                "cachedir": False, "allowed_extractors": ["generic"], "socket_timeout": 30,
-                "max_filesize": self.video_limit, "format_sort": ["res:720"], "merge_output_format": "mp4",
-                "outtmpl": os.path.join(tmp, "video.%(ext)s"), "progress_hooks": [cap],
-            }
-            try:
-                with yt_dlp.YoutubeDL(options) as ydl:
-                    ydl.download([url])
-            except yt_dlp.utils.YoutubeDLError as exc:
-                raise MediaError(str(exc).removeprefix("ERROR: ")[-300:]) from exc
-            files = [f for f in os.listdir(tmp) if not f.endswith(".part")]
-            if len(files) != 1:
-                raise MediaError("over the size limit or no video")
-            path = os.path.join(tmp, files[0])
-            if os.path.getsize(path) > self.video_limit:  # video and audio are each capped, not their sum
-                raise MediaError(f"is over {self.video_limit // 2**20} MB")
-            with open(path, "rb") as f:
-                return f.read(), mimetypes.guess_type(path)[0] or "video/mp4"
-
     def _karakeep(self, asset: dict) -> tuple[bytes, str]:
         """A video Karakeep downloaded for the bookmark. Karakeep is trusted, so its redirects are too."""
         if (asset.get("size") or 0) > self.video_limit:
             raise MediaError(f"is over {self.video_limit // 2**20} MB")
         with self.kk.stream("GET", f"/assets/{asset['id']}", follow_redirects=True) as resp:
             return _read(resp, self.video_limit, "video/")
-
-    def _video(self, url: str) -> tuple[bytes, str]:
-        parts = urlsplit(url)
-        if parts.hostname == "v.redd.it" and not VIDEO_STREAM.search(parts.path):
-            # shortcut: Reddit's playlist path as of 2026-12, the one yt-dlp falls back to too.
-            url = f"https://v.redd.it/{parts.path.strip('/').split('/')[0]}/DASHPlaylist.mpd"
-        check_url(url)
-        if VIDEO_STREAM.search(urlsplit(url).path):
-            return self._yt_dlp(url)
-        return download(self.http, url, self.video_limit, "video/")
 
     def store(self, note_id: str, content: str, bookmark: dict) -> str:
         """content with its media stored as attachments of note_id."""
@@ -797,24 +748,13 @@ class Media:
                 raise MediaError("SVG is not stored")
             return data, mime
 
-        def is_video_link(url: str) -> bool:
-            parts = urlsplit(url)
-            return parts.hostname == "v.redd.it" or bool(VIDEO_FILE.search(parts.path) or VIDEO_STREAM.search(parts.path))
-
-        def video_link(m: re.Match) -> str:
-            href = _attr(HREF, m[1])
-            found = href and is_video_link(urljoin(base, href)) and save(href, self._video, "file", "video")
-            return f"{m[0]} {ref(found)}" if found else m[0]
-
         def video_tag(m: re.Match) -> str:
             srcs = [s for s in [_attr(SRC, m[1])] + [_attr(SRC, t) for t in SOURCE_TAG.findall(m[2])] if s]
             if not srcs:
                 return m[0]
             poster = _attr(POSTER, m[1])
             out = f'<img src="{html.escape(poster)}">' if poster else ""
-            found = next(filter(None, (save(s, self._video, "file", "video") for s in srcs)), None)
-            original = f'<a href="{html.escape(urljoin(base, srcs[0]))}">Video</a>'
-            return out + f"<p>{original} {ref(found)}</p>" if found else out + f"<p>{original}</p>"
+            return out + f'<p><a href="{html.escape(urljoin(base, srcs[0]))}">Video</a></p>'
 
         def img_tag(m: re.Match) -> str:
             src = _attr(SRC, m[0])
@@ -824,9 +764,7 @@ class Media:
             new = html.escape(f"api/attachments/{found[0]}/image/{quote(found[1], safe='')}")
             return SRCSET.sub("", SRC.sub(lambda a: f'{a[1]}"{new}"', m[0], count=1))
 
-        if self.video_limit:
-            content = LINK_TAG.sub(video_link, content)
-            content = VIDEO_TAG.sub(video_tag, content)  # Trilium's editor drops <video>, so it becomes links
+        content = VIDEO_TAG.sub(video_tag, content)  # Trilium's editor drops <video>: keep its poster and a link
         content = IMG_TAG.sub(img_tag, content)
         for asset in bookmark.get("assets") or ():
             if asset.get("assetType") == "video" and self.video_limit and self.kk is not None:

@@ -31,7 +31,7 @@ All configuration is environment variables. Only the addresses and credentials o
 | Variable | Default | Meaning |
 |---|---|---|
 | `SHARP_SEARCH_URL` | | sharp-search's MCP endpoint, e.g. `http://sharp-search:8080/mcp`, for Reddit posts; empty makes them link-only notes. See [Reddit](reddit.md) |
-| `MAX_VIDEO_MB` | `50` | Videos up to this size are stored in Trilium, larger ones stay links; `0` stores none. See [Images and videos](what-gets-imported.md#images-and-videos) |
+| `MAX_VIDEO_MB` | `50` | A video Karakeep downloaded for a bookmark is copied into Trilium up to this size; `0` copies none. See [Images and videos](what-gets-imported.md#images-and-videos) |
 | `SYNC_INTERVAL` | `900` | Seconds between runs; `0` runs once and exits (non-zero on failure), for cron |
 | `LOG_LEVEL` | `INFO` | Python log level, e.g. `DEBUG` |
 

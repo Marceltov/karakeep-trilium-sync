@@ -552,7 +552,7 @@ def attachment_src(tr, title):
     return aid, f'src="api/attachments/{aid}/image/{title}"'
 
 
-def test_images_and_videos_of_a_page_become_attachments(dns):
+def test_images_of_a_page_become_attachments_and_videos_stay_links(dns):
     page = (
         '<p><img src="https://img.example/a%20b.png" srcset="https://img.example/a-2x.png 2x" alt="A"></p>'
         '<p><img src="/rel/c.jpg"><img src="https://img.example/a%20b.png"></p>'
@@ -563,33 +563,28 @@ def test_images_and_videos_of_a_page_become_attachments(dns):
         "https://img.example/a%20b.png": ("image/png", PNG),
         "https://example.com/rel/c.jpg": ("image/jpeg", b"jpeg"),
         "https://img.example/poster.jpg": ("image/jpeg", b"poster"),
-        "https://cdn.example/clip.mp4": ("video/mp4", b"mp4"),
-        "https://cdn.example/v.webm": ("video/webm", b"webm"),
     })
     kk, tr = FakeKarakeep([link_bookmark("b1", htmlContent=page)]), FakeTrilium()
     run(kk, tr, web.handler)
-    note_id, note = next(iter(tr.created().items()))
-    content = note["content"]
+    content = tr.titled("Article b1")["content"]
     assert {a["title"]: (a["role"], a["mime"], a["content"]) for a in tr.attachments.values()} == {
         "a b.png": ("image", "image/png", PNG), "c.jpg": ("image", "image/jpeg", b"jpeg"),
         "poster.jpg": ("image", "image/jpeg", b"poster"),
-        "clip.mp4": ("file", "video/mp4", b"mp4"), "v.webm": ("file", "video/webm", b"webm"),
     }
+    assert not any("cdn.example" in url for url in web.requests)  # videos come only from Karakeep
     assert web.requests.count("https://img.example/a%20b.png") == 1  # a repeated picture is stored once
     aid, src = attachment_src(tr, "a b.png")
     assert src.replace("a b", "a%20b") in content and content.count(aid) == 2 and "srcset" not in content
     assert "img.example" not in content and attachment_src(tr, "c.jpg")[1] in content
-    clip = next(a for a, att in tr.attachments.items() if att["title"] == "clip.mp4")
-    assert (f'<a href="https://cdn.example/clip.mp4">the clip</a> <a class="reference-link" '
-            f'href="#root/{note_id}?viewMode=attachments&amp;attachmentId={clip}">clip.mp4</a>') in content
-    assert "<video" not in content and '<a href="https://cdn.example/v.webm">Video</a> <a class="reference-link"' in content
+    assert '<p><a href="https://cdn.example/clip.mp4">the clip</a></p>' in content
+    assert "<video" not in content and attachment_src(tr, "poster.jpg")[1] in content
+    assert '<p><a href="https://cdn.example/v.webm">Video</a></p>' in content
 
 
 def test_media_from_private_hosts_is_never_fetched(dns):
     page = (
         '<img src="http://nas.internal/secret.png"><img src="http://localhost:8080/x.png">'
         '<img src="https://img.example/redirect.png"><img src="file:///etc/passwd">'
-        '<a href="http://nas.internal/movie.mp4">movie</a>'
     )
     web = FakeWeb({"https://img.example/redirect.png": "http://nas.internal/inner.png"})
     kk, tr = FakeKarakeep([link_bookmark("b1", htmlContent=page)]), FakeTrilium()
@@ -643,64 +638,19 @@ def test_karakeep_video_asset_is_stored_within_the_limit(dns):
 
 
 def test_no_videos_with_max_video_mb_zero(dns):
-    page = '<a href="https://cdn.example/clip.mp4">clip</a>'
-    kk, tr = FakeKarakeep([link_bookmark("b1", htmlContent=page)]), FakeTrilium()
-    web = FakeWeb({"https://cdn.example/clip.mp4": ("video/mp4", b"mp4")})
-    run(kk, tr, web.handler, max_video_mb=0)
-    assert not web.requests and not tr.attachments
+    bm = link_bookmark("b1")
+    bm["assets"] = [{"id": "v1", "assetType": "video", "size": 3}]
+    kk, tr = FakeKarakeep([bm]), FakeTrilium()
+    kk.assets = {"v1": b"vid"}
+    run(kk, tr, FakeWeb({}).handler, max_video_mb=0)
+    assert not tr.attachments
 
 
-class FakeYtDlp:
-    """yt_dlp.YoutubeDL: "downloads" size bytes in 1 MB steps, reporting progress like a stream."""
-
-    size = 6
-
-    def __init__(self, options):
-        self.options = options
-
-    @classmethod
-    def install(cls, monkeypatch):
-        calls = []
-        monkeypatch.setattr(ks.yt_dlp, "YoutubeDL", lambda options: cls(options).record(calls))
-        return calls
-
-    def record(self, calls):
-        self.calls = calls
-        return self
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def download(self, urls):
-        self.calls.append((urls[0], self.options))
-        try:
-            for done in range(1, self.size + 1):
-                for hook in self.options["progress_hooks"]:
-                    hook({"status": "downloading", "downloaded_bytes": done * 2**20})
-        except Exception as exc:  # what yt-dlp does with an error in a hook
-            raise ks.yt_dlp.utils.DownloadError(f"ERROR: {exc}") from exc
-        with open(self.options["outtmpl"].replace("%(ext)s", "mp4"), "wb") as f:
-            f.write(b"merged")
-
-
-def test_stream_over_the_limit_stops_and_stays_a_link(dns, monkeypatch):
-    calls = FakeYtDlp.install(monkeypatch)
-    monkeypatch.setattr(FakeYtDlp, "size", 30)
-    page = '<a href="https://cdn.example/live.m3u8">stream</a>'
-    kk, tr = FakeKarakeep([link_bookmark("b1", htmlContent=page)]), FakeTrilium()
-    run(kk, tr, FakeWeb({}).handler, max_video_mb=5)
-    assert len(calls) == 1 and not tr.attachments and tr.titled("Article b1")["content"].endswith(page)
-
-
-def test_reddit_images_and_video_from_sharp_search(dns, monkeypatch):
+def test_reddit_images_and_video_from_sharp_search(dns):
     """sharp-search's contract: images as ![alt](url), a video as [Video](url) after its poster."""
     md = (f"# A post\n{POST_URL}\n\n# A post\n\nLook:\n\n![a cat](https://preview.redd.it/cat.jpg?width=640&s=abc)\n\n"
           "![Video poster](https://external-preview.redd.it/poster.png)\n[Video](https://v.redd.it/abc123/HLSPlaylist.m3u8?a=1)\n\n"
           "[Clip](https://v.redd.it/def456)")
-    calls = FakeYtDlp.install(monkeypatch)
     web = FakeWeb({
         "https://preview.redd.it/cat.jpg?width=640&s=abc": ("image/jpeg", b"cat"),
         "https://external-preview.redd.it/poster.png": ("image/png", PNG),
@@ -714,15 +664,9 @@ def test_reddit_images_and_video_from_sharp_search(dns, monkeypatch):
     stored = ks.Media(trc, None, 50, httpx.MockTransport(web.handler)).store("n1", content, bm)
     assert "redd.it/cat.jpg" not in stored and 'alt="a cat"' in stored
     assert attachment_src(tr, "cat.jpg")[1] in stored and attachment_src(tr, "poster.png")[1] in stored
-    assert '<a href="https://v.redd.it/abc123/HLSPlaylist.m3u8?a=1">Video</a> <a class="reference-link"' in stored
-    assert '<a href="https://v.redd.it/def456">Clip</a> <a class="reference-link"' in stored
-    videos = [(a["title"], a["role"], a["mime"], a["content"]) for a in tr.attachments.values() if a["role"] == "file"]
-    assert videos == [("abc123.mp4", "file", "video/mp4", b"merged"), ("def456.mp4", "file", "video/mp4", b"merged")]
-    # The playlist sharp-search gives is used as is; a bare v.redd.it link gets Reddit's DASH playlist.
-    assert [url for url, _ in calls] == ["https://v.redd.it/abc123/HLSPlaylist.m3u8?a=1",
-                                         "https://v.redd.it/def456/DASHPlaylist.mpd"]
-    assert calls[0][1]["allowed_extractors"] == ["generic"]
-    assert "v.redd.it" in dns
+    # The video stays a link: the sync stores only videos Karakeep downloaded itself.
+    assert '<a href="https://v.redd.it/abc123/HLSPlaylist.m3u8?a=1">Video</a></p>' in stored
+    assert all(a["role"] == "image" for a in tr.attachments.values()) and not any("v.redd.it" in u for u in web.requests)
 
 
 @pytest.mark.parametrize("addresses", [
